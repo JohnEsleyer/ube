@@ -374,6 +374,12 @@ func lexLine(line string) []formatToken {
 			continue
 		}
 
+		if strings.HasPrefix(line[i:], "::") {
+			tokens = append(tokens, formatToken{kind: tokPunct, text: "::"})
+			i += 2
+			continue
+		}
+
 		matched := ""
 		for _, op := range []string{"<<=", ">>=", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="} {
 			if strings.HasPrefix(line[i:], op) {
@@ -475,6 +481,9 @@ func formatLine(line string) string {
 		switch {
 		case i == 0:
 			space = false
+		case text == "::":
+			// Scope resolution binds tightly on both sides: math::clamp(x).
+			space = false
 		case text == ")" || text == "]" || text == "," || text == ";" || text == "." || text == ":" || text == "?":
 			space = false
 		case text == "}":
@@ -498,6 +507,11 @@ func formatLine(line string) string {
 			}
 		default:
 			space = prev != "" && prev != "(" && prev != "[" && prev != "]" && prev != "." && !prevUnary
+		}
+
+		// A token following "::" (member name, "(", "[") binds tightly too.
+		if prev == "::" {
+			space = false
 		}
 
 		if space && out.Len() > 0 && !strings.HasSuffix(out.String(), " ") {

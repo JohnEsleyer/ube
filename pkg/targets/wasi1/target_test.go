@@ -81,8 +81,8 @@ import "std/wasi" as wasi
 import "std/fs" as fs
 
 fn main() {
-	let cwd = wasi.WASI_AT_FDCWD()
-	let mut opts = fs.open_options()
+	let cwd = wasi::WASI_AT_FDCWD()
+	let mut opts = fs::open_options()
 	opts.read(true)
 	let mut file = opts.open("wasi1_fs_test.txt")?
 	file.close()?

@@ -514,9 +514,12 @@ func (p *Parser) parseType() UbeType {
 		t = StringBuilderType{}
 	} else if tok.Type == TokenIdent {
 		idName := p.advance().Val
-		// Qualified type name: `module.Type`. Preserve the dot as data; the
-		// typechecker resolves it through the alias map to a canonical
-		// symbol name. Do NOT splice into "__" here.
+		// Qualified type name: `module::Type`.
+		for p.check(TokenColonColon) {
+			p.advance()
+			idName += "." + p.expect(TokenIdent, "Expected type name after '::'").Val
+		}
+		// Also support legacy '.' in type annotations if encountered during transition
 		for p.check(TokenDot) {
 			p.advance()
 			idName += "." + p.expect(TokenIdent, "Expected type name after '.'").Val

@@ -1,11 +1,12 @@
 // File: tests/test_v15_features.ube
+
 package main
 
 import "std/env"
 
 fn assert(cond: bool) {
     if !cond {
-        env.exit(1)
+        env::exit(1)
     }
 }
 

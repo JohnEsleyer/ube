@@ -20,7 +20,7 @@ func TestParser_QualifiedStructLiteral(t *testing.T) {
 package main
 
 fn main() {
-    let s = mh.Stats{ min: 5, max: 25, count: 10 }
+    let s = mh::Stats{ min: 5, max: 25, count: 10 }
 }
 `
 	lexer := compiler.NewLexer("main.ube", src)
@@ -123,7 +123,7 @@ pub fn (s Stats) range() -> i32 {
 import "./math_helpers" as mh
 
 fn main() {
-    let s = mh.Stats{ min: 5, max: 25, count: 10 }
+    let s = mh::Stats{ min: 5, max: 25, count: 10 }
     let r = s.range()
     println(r)
 }

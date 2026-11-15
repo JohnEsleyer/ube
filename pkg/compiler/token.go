@@ -57,6 +57,7 @@ const (
 	TokenComma         TokenType = ","
 	TokenDot           TokenType = "."
 	TokenDotDot        TokenType = ".."
+	TokenColonColon    TokenType = "::"
 	TokenSemicolon     TokenType = ";"
 	TokenAssign        TokenType = "="
 	TokenPlusAssign    TokenType = "+="

@@ -1,13 +1,21 @@
 package zlib
 
 // File: std/compress/zlib/zlib.ube
+
 //
+
 // RFC 1950 zlib container with RFC 1951 DEFLATE stored blocks.
+
 //
+
 // `compress` emits a valid zlib stream using uncompressed DEFLATE blocks. This
+
 // keeps the implementation dependency-free and deterministic while remaining
+
 // readable by any conforming zlib/DEFLATE decoder. `decompress` accepts stored
+
 // blocks and verifies the trailing Adler-32 checksum.
+
 
 import "std/hash"
 
@@ -26,7 +34,9 @@ fn push_u32_be(mut out: []u8, value: u32) {
 pub fn compress(input: []u8) -> []u8 {
     let mut out = []u8{}
     // CMF: CM=8 (DEFLATE), CINFO=7 (32K window). FLG: FCHECK chosen so that
+
     // (CMF * 256 + FLG) is a multiple of 31, no dictionary.
+
     out.push(0x78)
     out.push(0x01)
 
@@ -60,7 +70,7 @@ pub fn compress(input: []u8) -> []u8 {
         }
     }
 
-    let checksum = hash.adler32(input)
+    let checksum = hash::adler32(input)
     push_u32_be(mut out, checksum)
     return out
 }
@@ -122,7 +132,7 @@ pub fn decompress(input: []u8) -> []u8 ! string {
         ((input[pos + 1] as u32) << 16) |
         ((input[pos + 2] as u32) << 8) |
         (input[pos + 3] as u32)
-    let actual = hash.adler32(out)
+    let actual = hash::adler32(out)
     if expected != actual {
         return error("zlib Adler-32 checksum mismatch")
     }

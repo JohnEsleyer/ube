@@ -588,16 +588,7 @@ func (tc *Typechecker) inferExpr(expr Expr, env *TypeEnvironment) (UbeType, erro
 			if id, ok := mem.Target.(*IdentExpr); ok {
 				if _, isVar := env.LookupVar(id.Name); !isVar {
 					if _, isMod := tc.ModuleAliases[id.Name]; isMod {
-						if _, sig, found := tc.lookupModuleMember(id.Name, mem.Member); found {
-							if sig.Package != "" && env.CurModule != "" && sig.Package != env.CurModule && !sig.IsPub {
-								return nil, fmt.Errorf("[%s] cannot access unexported function '%s' from package '%s'", e.At, mem.Member, sig.Package)
-							}
-							if err := tc.checkCallArgs(e.Args, sig.Params, sig.Escaping, env, e.At); err != nil {
-								return nil, err
-							}
-							return sig.RetType, nil
-						}
-						return nil, fmt.Errorf("[%s] module '%s' has no function '%s'", e.At, id.Name, mem.Member)
+						return nil, fmt.Errorf("[%s] cannot access package member '%s' with '.'; use '%s::%s' instead", e.At, mem.Member, id.Name, mem.Member)
 					}
 				}
 			}
@@ -1186,13 +1177,7 @@ func (tc *Typechecker) inferExpr(expr Expr, env *TypeEnvironment) (UbeType, erro
 		if id, ok := e.Target.(*IdentExpr); ok {
 			if _, isVar := env.LookupVar(id.Name); !isVar {
 				if _, isMod := tc.ModuleAliases[id.Name]; isMod {
-					if _, sig, found := tc.lookupModuleMember(id.Name, e.Member); found && len(sig.Params) == 0 {
-						if sig.Package != "" && env.CurModule != "" && sig.Package != env.CurModule && !sig.IsPub {
-							return nil, fmt.Errorf("[%s] cannot access unexported member '%s' from package '%s'", e.At, e.Member, sig.Package)
-						}
-						return sig.RetType, nil
-					}
-					return nil, fmt.Errorf("[%s] module '%s' has no member '%s'", e.At, id.Name, e.Member)
+					return nil, fmt.Errorf("[%s] cannot access package member '%s' with '.'; use '%s::%s' instead", e.At, e.Member, id.Name, e.Member)
 				}
 			}
 			enumName := tc.canonicalName(id.Name)

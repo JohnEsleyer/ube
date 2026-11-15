@@ -4,7 +4,7 @@ import "std/env"
 
 fn assert(cond: bool) {
     if !cond {
-        env.exit(1)
+        env::exit(1)
     }
 }
 
@@ -46,6 +46,7 @@ fn test_defer_loop_iteration_cleanup() {
     }
 
     // Defer runs at the end of each iteration (after i is incremented)
+
     assert(tracker.log.len == 6)
     assert(tracker.log[0] == 0)
     assert(tracker.log[1] == 101)

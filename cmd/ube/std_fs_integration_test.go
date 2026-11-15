@@ -87,19 +87,19 @@ import "std/fs" as fs
 
 fn main() -> bool ! string {
     println("before write_string")
-    fs.write_string("e2e.txt", "first line\n")?
+    fs::write_string("e2e.txt", "first line\n")?
     println("after write_string")
-    fs.append_string("e2e.txt", "second line\n")?
+    fs::append_string("e2e.txt", "second line\n")?
     println("after append_string")
 
-    let content = fs.read_to_string("e2e.txt")?
+    let content = fs::read_to_string("e2e.txt")?
     println(content)
 
-    let mut opts = fs.open_options()
+    let mut opts = fs::open_options()
     opts.read(true)
     opts.write(true)
     let mut file = opts.open("e2e.txt")?
-    file.seek(0, fs.SEEK_SET())?
+    file.seek(0, fs::SEEK_SET())?
 
     let mut buf = []u8{}
     buf.resize(8)
@@ -107,8 +107,8 @@ fn main() -> bool ! string {
     println(f"read {n} bytes")
     file.close()?
 
-    fs.remove_file("e2e.txt")?
-    let still_there = fs.exists("e2e.txt")
+    fs::remove_file("e2e.txt")?
+    let still_there = fs::exists("e2e.txt")
     println(f"exists {still_there}")
     return true
 }

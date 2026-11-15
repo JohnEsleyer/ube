@@ -131,8 +131,8 @@ fn hidden() -> i32 {
 import "../util"
 
 fn main() {
-    let p = util.Point{ x: 10, y: 11 }
-    println(util.double(p.x + p.y))
+    let p = util::Point{ x: 10, y: 11 }
+    println(util::double(p.x + p.y))
 }
 `)
 
@@ -152,7 +152,7 @@ pub fn double(n: i32) -> i32 {
 import "../util" as u
 
 fn main() {
-    println(u.double(21))
+    println(u::double(21))
 }
 `)
 
@@ -172,7 +172,7 @@ fn hidden() -> i32 {
 import "../util"
 
 fn main() {
-    println(util.hidden())
+    println(util::hidden())
 }
 `)
 
@@ -203,7 +203,7 @@ pub struct Point {
 import "../util"
 
 fn main() {
-    let p = util.Point{ x: 1, hidden: 2 }
+    let p = util::Point{ x: 1, hidden: 2 }
     println(p.x)
 }
 `)

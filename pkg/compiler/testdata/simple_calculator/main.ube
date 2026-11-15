@@ -1,6 +1,7 @@
 package main
 
 // File: _playground/simple_calculator/main.ube
+
 import "std/io"
 import "std/math"
 import "std/strings"
@@ -64,6 +65,7 @@ fn main(){
     let mut calc = Calculator{memory: 0.0, operations_performed: 0}
 
     // Perform operations inside a regional bump arena scope
+
     
     arena {
         let add_op = Operation.Add(150.5, 49.5)
@@ -85,7 +87,7 @@ fn main(){
 
         println(f"Division by zero fallback result: {safe_result}")
         
-        calc.memory = math.clamp_f32(calc.memory, 0.0, 50.0)
+        calc.memory = math::clamp_f32(calc.memory, 0.0, 50.0)
 
         println(f"Clamped memory to range [0.0, 50.0]: {calc.memory}")
         

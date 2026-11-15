@@ -8,7 +8,7 @@ import (
 	"github.com/JohnEsleyer/ube/pkg/compiler"
 )
 
-func CompletionItems(source string, p lspPosition) []map[string]any {
+func CompletionItems(uri, source string, p lspPosition) []map[string]any {
 	items := []map[string]any{}
 	lines := strings.Split(source, "\n")
 	prefix := ""
@@ -42,8 +42,12 @@ func CompletionItems(source string, p lspPosition) []map[string]any {
 		}
 	}
 
-	if strings.HasSuffix(prefix, ".") {
-		beforeDot := strings.TrimSuffix(prefix, ".")
+	if strings.HasSuffix(prefix, ".") || strings.HasSuffix(prefix, "::") {
+		sep := "."
+		if strings.HasSuffix(prefix, "::") {
+			sep = "::"
+		}
+		beforeDot := strings.TrimSuffix(prefix, sep)
 		qualifier := ""
 		for i := len(beforeDot) - 1; i >= 0; i-- {
 			if isWord(beforeDot[i]) {
@@ -53,7 +57,21 @@ func CompletionItems(source string, p lspPosition) []map[string]any {
 			}
 		}
 		if qualifier != "" {
-			if pkgItems := qualifiedMemberCompletions(source, qualifier); len(pkgItems) > 0 {
+			// Mid-typing ("math::" with no member yet) does not parse.
+			// Splice a placeholder identifier at the cursor so the probe
+			// program parses and the full module graph loads.
+			probe := source
+			if int(p.Line) < len(lines) {
+				probeLines := append([]string(nil), lines...)
+				lineText := probeLines[p.Line]
+				cc := int(p.Character)
+				if cc > len(lineText) {
+					cc = len(lineText)
+				}
+				probeLines[p.Line] = lineText[:cc] + "__lsp_member" + lineText[cc:]
+				probe = strings.Join(probeLines, "\n")
+			}
+			if pkgItems := qualifiedMemberCompletions(uri, probe, qualifier); len(pkgItems) > 0 {
 				return pkgItems
 			}
 		}
@@ -145,8 +163,8 @@ func CompletionItems(source string, p lspPosition) []map[string]any {
 
 // qualifiedMemberCompletions returns the exported members of the imported
 // package referenced by qualifier, or nil when qualifier is not an import.
-func qualifiedMemberCompletions(source, qualifier string) []map[string]any {
-	prog, err := getProgram("", source)
+func qualifiedMemberCompletions(uri, source, qualifier string) []map[string]any {
+	prog, err := getProgram(uri, source)
 	if err != nil || prog == nil {
 		return nil
 	}

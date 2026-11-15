@@ -31,7 +31,13 @@ func Hover(uri, source string, p lspPosition) any {
 	}
 	word := line[a:b]
 	qualifier := ""
-	if a > 1 && line[a-1] == '.' {
+	if a >= 2 && line[a-2:a] == "::" {
+		qa := a - 2
+		for qa > 0 && isWord(line[qa-1]) {
+			qa--
+		}
+		qualifier = line[qa : a-2]
+	} else if a > 1 && line[a-1] == '.' {
 		qa := a - 1
 		for qa > 0 && isWord(line[qa-1]) {
 			qa--

@@ -1,25 +1,33 @@
 package fs
 
 // File: std/wasi2/fs/fs.ube
+
 //
+
 // std/wasi2/fs - filesystem and path utilities for WASI 0.2 components
+
 // via wasi:filesystem/preopens@0.2.0 and wasi:filesystem/types@0.2.0.
+
 
 import "std/wasi" as wasi
 
 // ============================================================================
+
 // 1. Constants & Error Translation
+
 // ============================================================================
+
 
 pub fn SEEK_SET() -> i32 { return 0 }
 pub fn SEEK_CUR() -> i32 { return 1 }
 pub fn SEEK_END() -> i32 { return 2 }
 
 pub fn PREOPEN_BASE_FD() -> i32 {
-	return wasi.preopen_dir()
+	return wasi::preopen_dir()
 }
 
 // Translates WASI 0.2 error-code enum values (0..36) to descriptive messages.
+
 fn wasi2_error_to_string(code: i32, path: string) -> string {
 	if code == 20 {
 		return f"file or directory not found: '{path}' (no-entry)"
@@ -43,7 +51,7 @@ fn wasi2_error_to_string(code: i32, path: string) -> string {
 }
 
 fn preopen_or_err(path: string) -> i32 ! string {
-	let dir = wasi.preopen_dir()
+	let dir = wasi::preopen_dir()
 	if dir < 0 {
 		return error(f"no preopened directory available for '{path}'")
 	}
@@ -51,8 +59,11 @@ fn preopen_or_err(path: string) -> i32 ! string {
 }
 
 // ============================================================================
+
 // 2. Path Manipulation
+
 // ============================================================================
+
 
 fn copy_str(s: string) -> string {
 	return f"{s}"
@@ -298,8 +309,11 @@ pub fn path_clean(p: string) -> string {
 }
 
 // ============================================================================
+
 // 3. OpenOptions & File Mode Builder
+
 // ============================================================================
+
 
 pub struct OpenOptions {
 	read_opt:       bool,
@@ -364,23 +378,23 @@ pub fn (o OpenOptions) open(path: string) -> File ! string {
 
 	let mut open_flags = 0
 	if o.create_new_opt {
-		open_flags = open_flags | wasi.WASI_O_CREAT() | wasi.WASI_O_EXCL()
+		open_flags = open_flags | wasi::WASI_O_CREAT() | wasi::WASI_O_EXCL()
 	} else if o.create_opt {
-		open_flags = open_flags | wasi.WASI_O_CREAT()
+		open_flags = open_flags | wasi::WASI_O_CREAT()
 	}
 	if o.truncate_opt {
-		open_flags = open_flags | wasi.WASI_O_TRUNC()
+		open_flags = open_flags | wasi::WASI_O_TRUNC()
 	}
 
 	let mut desc_flags = 0
 	if o.read_opt {
-		desc_flags = desc_flags | wasi.WASI_DESC_READ()
+		desc_flags = desc_flags | wasi::WASI_DESC_READ()
 	}
 	if o.write_opt {
-		desc_flags = desc_flags | wasi.WASI_DESC_WRITE()
+		desc_flags = desc_flags | wasi::WASI_DESC_WRITE()
 	}
 
-	let fd = wasi.open_at_raw(dir_fd, p.raw, wasi.WASI_PATH_SYMLINK_FOLLOW(), open_flags, desc_flags)
+	let fd = wasi::open_at_raw(dir_fd, p.raw, wasi::WASI_PATH_SYMLINK_FOLLOW(), open_flags, desc_flags)
 	if fd < 0 {
 		return error(wasi2_error_to_string(-fd - 1, p.raw))
 	}
@@ -397,8 +411,11 @@ pub fn (o OpenOptions) open(path: string) -> File ! string {
 }
 
 // ============================================================================
+
 // 4. File Handle
+
 // ============================================================================
+
 
 pub struct File {
 	fd:      i32,
@@ -410,7 +427,7 @@ pub fn (f File) read(mut buf: []u8) -> i32 ! string {
 	if !f.is_open {
 		return error("attempt to read from closed file")
 	}
-	let n = wasi.fd_read_raw(f.fd, mut buf)
+	let n = wasi::fd_read_raw(f.fd, mut buf)
 	if n < 0 {
 		return error(wasi2_error_to_string(-n - 1, f.path))
 	}
@@ -427,7 +444,7 @@ pub fn (f File) read_all() -> []u8 ! string {
 	let mut offset: i64 = 0
 
 	while true {
-		let bytes_read = wasi.desc_read_raw(f.fd, mut chunk, offset)
+		let bytes_read = wasi::desc_read_raw(f.fd, mut chunk, offset)
 		if bytes_read < 0 {
 			return error(wasi2_error_to_string(-bytes_read - 1, f.path))
 		}
@@ -453,7 +470,7 @@ pub fn (f File) write(data: []u8) -> i32 ! string {
 	if !f.is_open {
 		return error("attempt to write to closed file")
 	}
-	let n = wasi.fd_write_raw(f.fd, data)
+	let n = wasi::fd_write_raw(f.fd, data)
 	if n < 0 {
 		return error(wasi2_error_to_string(-n - 1, f.path))
 	}
@@ -476,7 +493,7 @@ pub fn (f File) flush() -> bool ! string {
 	if !f.is_open {
 		return error("attempt to sync closed file")
 	}
-	let rc = wasi.desc_sync_raw(f.fd)
+	let rc = wasi::desc_sync_raw(f.fd)
 	if rc < 0 {
 		return error(wasi2_error_to_string(-rc - 1, f.path))
 	}
@@ -492,7 +509,9 @@ pub fn (f File) seek(offset: i32, whence: i32) -> i32 ! string {
 		base = f.size()?
 	} else if whence == SEEK_CUR() {
 		// Note: for sequential reads/writes, descriptor offset tracking lives in
+
 		// the host layer via wasi_fd_read_raw / wasi_fd_write_raw.
+
 		base = 0
 	}
 	let target = base + offset
@@ -512,7 +531,7 @@ pub fn (f File) size() -> i32 ! string {
 		return error("attempt to query size of closed file")
 	}
 	let mut stat_buf = [4]i64{0, 0, 0, 0}
-	let rc = wasi.desc_stat_raw(f.fd, mut stat_buf)
+	let rc = wasi::desc_stat_raw(f.fd, mut stat_buf)
 	if rc < 0 {
 		return error(wasi2_error_to_string(-rc - 1, f.path))
 	}
@@ -524,13 +543,16 @@ pub fn (mut f File) close() -> bool ! string {
 		return true
 	}
 	f.is_open = false
-	wasi.desc_drop_raw(f.fd)
+	wasi::desc_drop_raw(f.fd)
 	return true
 }
 
 // ============================================================================
+
 // 5. Metadata & Inspection
+
 // ============================================================================
+
 
 pub struct Metadata {
 	size:       i32,
@@ -551,7 +573,7 @@ pub fn metadata(path: string) -> Metadata ! string {
 	let p = Path{ raw: move path }
 	let dir_fd = preopen_or_err(p.raw)?
 	let mut stat_buf = [4]i64{0, 0, 0, 0}
-	let rc = wasi.path_stat_raw(dir_fd, p.raw, mut stat_buf)
+	let rc = wasi::path_stat_raw(dir_fd, p.raw, mut stat_buf)
 	if rc < 0 {
 		return error(wasi2_error_to_string(-rc - 1, p.raw))
 	}
@@ -591,8 +613,11 @@ pub fn file_size(path: string) -> i32 ! string {
 }
 
 // ============================================================================
+
 // 6. Directory Operations
+
 // ============================================================================
+
 
 pub struct DirEntry {
 	name:    string,
@@ -612,7 +637,7 @@ pub fn (d DirEntry) full_path() -> string {
 pub fn create_dir(dir_path: string) -> bool ! string {
 	let p = Path{ raw: move dir_path }
 	let dir_fd = preopen_or_err(p.raw)?
-	let rc = wasi.create_dir_at_raw(dir_fd, p.raw)
+	let rc = wasi::create_dir_at_raw(dir_fd, p.raw)
 	if rc < 0 {
 		return error(wasi2_error_to_string(-rc - 1, p.raw))
 	}
@@ -639,7 +664,7 @@ pub fn create_dir_all(dir_path: string) -> bool ! string {
 pub fn remove_file(path: string) -> bool ! string {
 	let p = Path{ raw: move path }
 	let dir_fd = preopen_or_err(p.raw)?
-	let rc = wasi.unlink_at_raw(dir_fd, p.raw)
+	let rc = wasi::unlink_at_raw(dir_fd, p.raw)
 	if rc < 0 {
 		return error(wasi2_error_to_string(-rc - 1, p.raw))
 	}
@@ -649,7 +674,7 @@ pub fn remove_file(path: string) -> bool ! string {
 pub fn remove_dir(dir_path: string) -> bool ! string {
 	let p = Path{ raw: move dir_path }
 	let dir_fd = preopen_or_err(p.raw)?
-	let rc = wasi.remove_dir_at_raw(dir_fd, p.raw)
+	let rc = wasi::remove_dir_at_raw(dir_fd, p.raw)
 	if rc < 0 {
 		return error(wasi2_error_to_string(-rc - 1, p.raw))
 	}
@@ -657,8 +682,11 @@ pub fn remove_dir(dir_path: string) -> bool ! string {
 }
 
 // ============================================================================
+
 // 7. High-Level Convenience Functions
+
 // ============================================================================
+
 
 pub fn open(path: string) -> File ! string {
 	let mut opts = open_options()

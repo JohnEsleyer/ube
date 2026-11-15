@@ -23,7 +23,7 @@ func TestEndToEnd_StdFsOpenOptionsMethod(t *testing.T) {
 import "std/fs" as fs
 
 fn touch(path: string) -> bool ! string {
-    let mut opts = fs.open_options()
+    let mut opts = fs::open_options()
     opts.read(true)
     opts.write(true)
     let mut file = opts.open(path)?

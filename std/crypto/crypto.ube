@@ -1,9 +1,13 @@
 package crypto
 
 // File: std/crypto/crypto.ube
+
 //
+
 // Deterministic cryptographic integrity primitives: SHA-256 and HMAC-SHA256.
+
 // Intended for checksums, content addressing, and signatures, not TLS.
+
 
 import "std/encoding/hex"
 
@@ -128,7 +132,7 @@ pub fn sha256(data: []u8) -> []u8 {
 }
 
 pub fn sha256_hex(data: []u8) -> string {
-    return hex.encode(sha256(data))
+    return hex::encode(sha256(data))
 }
 
 pub fn sha256_str(s: string) -> string {
@@ -174,5 +178,5 @@ pub fn hmac_sha256(key: []u8, msg: []u8) -> []u8 {
 }
 
 pub fn hmac_sha256_hex(key: []u8, msg: []u8) -> string {
-    return hex.encode(hmac_sha256(key, msg))
+    return hex::encode(hmac_sha256(key, msg))
 }

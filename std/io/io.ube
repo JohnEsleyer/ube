@@ -2,14 +2,19 @@ package io
 
 // File: std/io/io.ube
 
+
 // Ube standard library: input/output primitives and stream utilities.
+
 
 import "std/wasi"
 import "std/bytes"
 
 // -------------------------------------------------------------
+
 // Core I/O Traits
+
 // -------------------------------------------------------------
+
 
 pub trait Reader {
     fn read(buf: []u8) -> i32 ! string
@@ -44,8 +49,11 @@ pub trait StringWriter {
 }
 
 // -------------------------------------------------------------
+
 // Seek Constants
+
 // -------------------------------------------------------------
+
 
 pub fn io_seek_set() -> i32 { return 0 }
 pub fn io_seek_cur() -> i32 { return 1 }
@@ -56,8 +64,11 @@ pub fn IO_SEEK_CUR() -> i32 { return 1 }
 pub fn IO_SEEK_END() -> i32 { return 2 }
 
 // -------------------------------------------------------------
+
 // Standard Streams (WASI Backed)
+
 // -------------------------------------------------------------
+
 
 pub struct Stdin {
     pub fd: i32
@@ -68,12 +79,12 @@ pub fn io_stdin() -> Stdin {
 }
 
 pub fn (s Stdin) read(mut buf: []u8) -> i32 ! string {
-    return wasi.fd_read_bytes(s.fd, buf)
+    return wasi::fd_read_bytes(s.fd, buf)
 }
 
 pub fn (s Stdin) read_byte() -> i32 ! string {
     let mut b = []u8{0}
-    let res = wasi.fd_read_bytes(s.fd, b)
+    let res = wasi::fd_read_bytes(s.fd, b)
     if let n = res {
         if n <= 0 {
             return -1
@@ -97,26 +108,26 @@ pub fn io_stdout() -> Stdout {
 }
 
 pub fn (s Stdout) write(data: []u8) -> i32 ! string {
-    return wasi.fd_write_bytes(s.fd, data)
+    return wasi::fd_write_bytes(s.fd, data)
 }
 
 pub fn (s Stdout) write_byte(val: u8) -> i32 ! string {
     let mut b = []u8{val}
-    return wasi.fd_write_bytes(s.fd, b)
+    return wasi::fd_write_bytes(s.fd, b)
 }
 
 pub fn (s Stdout) write_string(str: string) -> i32 ! string {
-    return wasi.fd_write_bytes(s.fd, str.bytes())
+    return wasi::fd_write_bytes(s.fd, str.bytes())
 }
 
 pub fn (s Stdout) write_line(str: string) -> i32 ! string {
     let mut b = str.bytes()
     b.push(10)
-    return wasi.fd_write_bytes(s.fd, move b)
+    return wasi::fd_write_bytes(s.fd, move b)
 }
 
 pub fn (s Stdout) flush() -> bool ! string {
-    let res = wasi.fd_sync_raw(s.fd)
+    let res = wasi::fd_sync_raw(s.fd)
     if res != 0 {
         return error("failed to flush stdout")
     }
@@ -132,26 +143,26 @@ pub fn io_stderr() -> Stderr {
 }
 
 pub fn (s Stderr) write(data: []u8) -> i32 ! string {
-    return wasi.fd_write_bytes(s.fd, data)
+    return wasi::fd_write_bytes(s.fd, data)
 }
 
 pub fn (s Stderr) write_byte(val: u8) -> i32 ! string {
     let mut b = []u8{val}
-    return wasi.fd_write_bytes(s.fd, b)
+    return wasi::fd_write_bytes(s.fd, b)
 }
 
 pub fn (s Stderr) write_string(str: string) -> i32 ! string {
-    return wasi.fd_write_bytes(s.fd, str.bytes())
+    return wasi::fd_write_bytes(s.fd, str.bytes())
 }
 
 pub fn (s Stderr) write_line(str: string) -> i32 ! string {
     let mut b = str.bytes()
     b.push(10)
-    return wasi.fd_write_bytes(s.fd, move b)
+    return wasi::fd_write_bytes(s.fd, move b)
 }
 
 pub fn (s Stderr) flush() -> bool ! string {
-    let res = wasi.fd_sync_raw(s.fd)
+    let res = wasi::fd_sync_raw(s.fd)
     if res != 0 {
         return error("failed to flush stderr")
     }
@@ -159,8 +170,11 @@ pub fn (s Stderr) flush() -> bool ! string {
 }
 
 // -------------------------------------------------------------
+
 // File Object (WASI File Descriptor Wrapper)
+
 // -------------------------------------------------------------
+
 
 pub struct File {
     pub fd: i32
@@ -174,7 +188,7 @@ pub fn (f File) read(mut buf: []u8) -> i32 ! string {
     if f.fd < 0 {
         return error("read on closed file descriptor")
     }
-    return wasi.fd_read_bytes(f.fd, buf)
+    return wasi::fd_read_bytes(f.fd, buf)
 }
 
 pub fn (f File) read_byte() -> i32 ! string {
@@ -182,7 +196,7 @@ pub fn (f File) read_byte() -> i32 ! string {
         return error("read on closed file descriptor")
     }
     let mut b = []u8{0}
-    let res = wasi.fd_read_bytes(f.fd, b)
+    let res = wasi::fd_read_bytes(f.fd, b)
     if let n = res {
         if n <= 0 {
             return -1
@@ -196,7 +210,7 @@ pub fn (f File) write(data: []u8) -> i32 ! string {
     if f.fd < 0 {
         return error("write on closed file descriptor")
     }
-    return wasi.fd_write_bytes(f.fd, data)
+    return wasi::fd_write_bytes(f.fd, data)
 }
 
 pub fn (f File) write_byte(val: u8) -> i32 ! string {
@@ -204,7 +218,7 @@ pub fn (f File) write_byte(val: u8) -> i32 ! string {
         return error("write on closed file descriptor")
     }
     let mut b = []u8{val}
-    return wasi.fd_write_bytes(f.fd, b)
+    return wasi::fd_write_bytes(f.fd, b)
 }
 
 pub fn (f File) write_string(s: string) -> i32 ! string {
@@ -221,7 +235,7 @@ pub fn (f File) flush() -> bool ! string {
     if f.fd < 0 {
         return true
     }
-    let res = wasi.fd_sync_raw(f.fd)
+    let res = wasi::fd_sync_raw(f.fd)
     if res != 0 {
         return error("failed to flush file descriptor")
     }
@@ -232,7 +246,7 @@ pub fn (f File) seek(offset: i32, whence: i32) -> i32 ! string {
     if f.fd < 0 {
         return error("seek on closed file descriptor")
     }
-    let res = wasi.fd_seek_raw(f.fd, offset, whence)
+    let res = wasi::fd_seek_raw(f.fd, offset, whence)
     if res < 0 {
         return error("failed to seek file")
     }
@@ -249,7 +263,7 @@ pub fn (f File) rewind() -> bool ! string {
 
 pub fn (mut f File) close() -> bool ! string {
     if f.fd >= 0 {
-        let res = wasi.fd_close_raw(f.fd)
+        let res = wasi::fd_close_raw(f.fd)
         f.fd = -1
         if res != 0 {
             return error("failed to close file descriptor")
@@ -259,8 +273,11 @@ pub fn (mut f File) close() -> bool ! string {
 }
 
 // -------------------------------------------------------------
+
 // In-Memory Streams (BytesReader & BytesWriter)
+
 // -------------------------------------------------------------
+
 
 pub struct BytesReader {
     pub data: []u8,
@@ -404,18 +421,18 @@ pub fn (mut r BytesReader) reset() {
 }
 
 pub struct BytesWriter {
-    pub buf: bytes.ByteBuffer
+    pub buf: bytes::ByteBuffer
 }
 
 pub fn bytes_writer_new() -> BytesWriter {
     return BytesWriter {
-        buf: bytes.buffer_new(0)
+        buf: bytes::buffer_new(0)
     }
 }
 
 pub fn bytes_writer_with_capacity(capacity: i32) -> BytesWriter {
     return BytesWriter {
-        buf: bytes.buffer_new(capacity)
+        buf: bytes::buffer_new(capacity)
     }
 }
 
@@ -468,8 +485,11 @@ pub fn (mut w BytesWriter) reset() {
 }
 
 // -------------------------------------------------------------
+
 // In-Memory String Reader
+
 // -------------------------------------------------------------
+
 
 pub struct StringReader {
     pub s: string,
@@ -597,8 +617,11 @@ pub fn (mut r StringReader) reset() {
 }
 
 // -------------------------------------------------------------
+
 // Buffered I/O (BufReader & BufWriter)
+
 // -------------------------------------------------------------
+
 
 pub struct BufReader {
     pub fd: i32,
@@ -633,7 +656,7 @@ pub fn buf_reader_new_with_capacity(fd: i32, capacity: i32) -> BufReader {
 pub fn (mut b BufReader) read_byte() -> i32 ! string {
     if b.pos >= b.limit {
         let fd = b.fd
-        let n = wasi.fd_read_bytes(fd, b.buf)
+        let n = wasi::fd_read_bytes(fd, b.buf)
         if let read_len = n {
             if read_len <= 0 {
                 return -1
@@ -657,7 +680,7 @@ pub fn (mut b BufReader) read(mut dst: []u8) -> i32 ! string {
     while total < dst.len {
         if b.pos >= b.limit {
             let fd = b.fd
-            let n = wasi.fd_read_bytes(fd, b.buf)
+            let n = wasi::fd_read_bytes(fd, b.buf)
             if let read_len = n {
                 if read_len <= 0 {
                     break
@@ -760,7 +783,7 @@ pub fn (mut w BufWriter) flush() -> bool ! string {
         to_write.push(w.buf[i])
         i += 1
     }
-    let res = wasi.fd_write_bytes(w.fd, move to_write)
+    let res = wasi::fd_write_bytes(w.fd, move to_write)
     if let written = res {
         w.count = 0
         return true
@@ -777,6 +800,7 @@ pub fn (mut w BufWriter) write(data: []u8) -> i32 ! string {
             let fl = w.flush()
             if let ok = fl {
                 // flushed ok
+
             } else {
                 return error("failed to flush buffer during write")
             }
@@ -794,6 +818,7 @@ pub fn (mut w BufWriter) write_byte(b: u8) -> i32 ! string {
         let fl = w.flush()
         if let ok = fl {
             // flushed ok
+
         } else {
             return error("failed to flush before writing byte")
         }
@@ -825,11 +850,12 @@ pub fn (mut w BufWriter) close() -> bool ! string {
     let fl = w.flush()
     if let ok = fl {
         // flush succeeded
+
     } else {
         return error("failed to flush buffer during close")
     }
     if w.fd >= 0 {
-        let res = wasi.fd_close_raw(w.fd)
+        let res = wasi::fd_close_raw(w.fd)
         w.fd = -1
         if res != 0 {
             return error("failed to close file descriptor")
@@ -839,8 +865,11 @@ pub fn (mut w BufWriter) close() -> bool ! string {
 }
 
 // -------------------------------------------------------------
+
 // Stream Combinators & Helpers
+
 // -------------------------------------------------------------
+
 
 pub fn read_all(mut r: BytesReader) -> []u8 {
     let mut out = []u8{}
@@ -884,7 +913,7 @@ pub fn read_all_fd(fd: i32) -> []u8 {
         i += 1
     }
     while true {
-        let res = wasi.fd_read_bytes(fd, chunk)
+        let res = wasi::fd_read_bytes(fd, chunk)
         if let n = res {
             if n <= 0 {
                 break
@@ -918,7 +947,7 @@ pub fn write_all_bytes(fd: i32, data: []u8) -> bool ! string {
             chunk.push(data[i])
             i += 1
         }
-        let res = wasi.fd_write_bytes(fd, move chunk)
+        let res = wasi::fd_write_bytes(fd, move chunk)
         if let n = res {
             if n <= 0 {
                 return error("zero bytes written to fd")
@@ -975,7 +1004,7 @@ pub fn copy_fd(dst_fd: i32, src_fd: i32) -> i32 {
         i += 1
     }
     while true {
-        let res = wasi.fd_read_bytes(src_fd, chunk)
+        let res = wasi::fd_read_bytes(src_fd, chunk)
         if let n = res {
             if n <= 0 {
                 break
@@ -986,7 +1015,7 @@ pub fn copy_fd(dst_fd: i32, src_fd: i32) -> i32 {
                 slice_to_write.push(chunk[j])
                 j += 1
             }
-            let w_res = wasi.fd_write_bytes(dst_fd, move slice_to_write)
+            let w_res = wasi::fd_write_bytes(dst_fd, move slice_to_write)
             if let written = w_res {
                 total += written
             } else {

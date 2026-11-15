@@ -102,3 +102,34 @@ fn broken( {`
 		t.Fatal("expected syntax error when formatting invalid source, got nil")
 	}
 }
+
+func TestFormatter_ScopeResolutionNoSpaces(t *testing.T) {
+	input := `package main
+
+import "std/math"
+
+fn main() {
+let x=math::clamp(5,0,10)
+println(x)
+}`
+	expected := `package main
+
+import "std/math"
+
+fn main() {
+    let x = math::clamp(5, 0, 10)
+    println(x)
+}
+`
+
+	got, err := formatter.Format("test.ube", input)
+	if err != nil {
+		t.Fatalf("unexpected formatting error: %v", err)
+	}
+	if got != expected {
+		t.Errorf("formatted output mismatch:\nGOT:\n%s\nWANT:\n%s", got, expected)
+	}
+	if strings.Contains(got, "math:: clamp") || strings.Contains(got, "math :: clamp") {
+		t.Errorf("scope resolution must not contain surrounding whitespace: %s", got)
+	}
+}

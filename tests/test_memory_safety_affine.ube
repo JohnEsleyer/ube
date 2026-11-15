@@ -4,7 +4,7 @@ import "std/env"
 
 fn assert(cond: bool) {
     if !cond {
-        env.exit(1)
+        env::exit(1)
     }
 }
 
@@ -126,16 +126,19 @@ fn test_affine_sequential_reactivations() {
     assert(consumed[0] == 77)
 
     // Linear reassignment reactivates the binding
+
     slot = []i32{}
     slot.push(1)
     assert(slot.len == 1)
     assert(slot[0] == 1)
 
     // Move again
+
     let consumed2 = move slot
     assert(consumed2[0] == 1)
 
     // Reactivate a second time
+
     slot = []i32{}
     slot.push(2)
     assert(slot.len == 1)

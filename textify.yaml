@@ -149,7 +149,7 @@ dirs:
 
   # Architecture Specifications, Post-Mortems & Plans
   _dev:
-    enabled: true
+    enabled: false
     group: docs
     include:
       - /docs

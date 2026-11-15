@@ -2,32 +2,47 @@ package fs
 
 // File: std/wasi1/fs/fs.ube
 
+
 // std/wasi1/fs - filesystem and path utilities for Ube on the WASI Preview 1
+
 // (0.1) target.
+
 //
+
 // File I/O is backed by WASI preview1. The raw syscalls live in std/wasi1/wasi;
+
 // this module provides a safe, ergonomic, zero-copy streaming API on top.
+
 //
+
 // All paths are resolved relative to the runtime's preopened working
+
 // directory (WASI_AT_FDCWD).
+
 
 import "std/wasi" as wasi
 
 // ============================================================================
+
 // 1. Constants & Rights
+
 // ============================================================================
+
 
 pub fn SEEK_SET() -> i32 { return 0 }
 pub fn SEEK_CUR() -> i32 { return 1 }
 pub fn SEEK_END() -> i32 { return 2 }
 
 // Standard WASI file rights bitmasks, narrowed to i32 for the raw intrinsics.
+
 // Write rights include FD_FILESTAT_SET_SIZE (4194304) required for WASI_O_TRUNC.
+
 fn rights_read_i32() -> i32 { return 2097190 }
 fn rights_write_i32() -> i32 { return 6291572 }
 fn rights_read_write_i32() -> i32 { return 6291574 }
 
 // Translates WASI errno integers to descriptive error strings.
+
 fn wasi_error_to_string(code: i32, path: string) -> string {
     if code == 2 {
         return f"file or directory not found: '{path}' (ENOENT)"
@@ -51,11 +66,16 @@ fn wasi_error_to_string(code: i32, path: string) -> string {
 }
 
 // ============================================================================
+
 // 2. Path Manipulation
+
 // ============================================================================
 
+
 // Returns an independent copy of a string. Interpolation builds a fresh value,
+
 // which keeps callers from losing ownership of the source string.
+
 fn copy_str(s: string) -> string {
     return f"{s}"
 }
@@ -112,6 +132,7 @@ pub fn path_is_absolute(p: string) -> bool {
         return true
     }
     // Windows drive letter: "C:/" or "C:\".
+
     if p.len >= 3 && p[1] == 58 && (p[2] == 47 || p[2] == 92) {
         return true
     }
@@ -251,6 +272,7 @@ pub fn path_with_extension(p: string, new_ext: string) -> string {
 }
 
 // Normalizes '.' and '..' path segments.
+
 pub fn path_clean(p: string) -> string {
     if p.len == 0 {
         return "."
@@ -310,8 +332,11 @@ pub fn path_clean(p: string) -> string {
 }
 
 // ============================================================================
+
 // 3. OpenOptions & File Mode Builder
+
 // ============================================================================
+
 
 pub struct OpenOptions {
     read_opt:       bool,
@@ -375,17 +400,17 @@ pub fn (o OpenOptions) open(path: string) -> File ! string {
 
     let mut oflags = 0
     if o.create_new_opt {
-        oflags = oflags | wasi.WASI_O_CREAT() | wasi.WASI_O_EXCL()
+        oflags = oflags | wasi::WASI_O_CREAT() | wasi::WASI_O_EXCL()
     } else if o.create_opt {
-        oflags = oflags | wasi.WASI_O_CREAT()
+        oflags = oflags | wasi::WASI_O_CREAT()
     }
     if o.truncate_opt {
-        oflags = oflags | wasi.WASI_O_TRUNC()
+        oflags = oflags | wasi::WASI_O_TRUNC()
     }
 
     let mut fdflags = 0
     if o.append_opt {
-        fdflags = fdflags | wasi.WASI_FDFLAGS_APPEND()
+        fdflags = fdflags | wasi::WASI_FDFLAGS_APPEND()
     }
 
     let mut rights_base = rights_read_i32()
@@ -395,7 +420,7 @@ pub fn (o OpenOptions) open(path: string) -> File ! string {
         rights_base = rights_write_i32()
     }
 
-    let fd = wasi.path_open_raw(p.raw, oflags, fdflags, rights_base, 0)
+    let fd = wasi::path_open_raw(p.raw, oflags, fdflags, rights_base, 0)
     if fd < 0 {
         return error(wasi_error_to_string(-fd, p.raw))
     }
@@ -408,8 +433,11 @@ pub fn (o OpenOptions) open(path: string) -> File ! string {
 }
 
 // ============================================================================
+
 // 4. File Handle
+
 // ============================================================================
+
 
 pub struct File {
     fd:      i32,
@@ -421,7 +449,7 @@ pub fn (f File) read(mut buf: []u8) -> i32 ! string {
     if !f.is_open {
         return error("attempt to read from closed file")
     }
-    let n = wasi.fd_read_raw(f.fd, mut buf)
+    let n = wasi::fd_read_raw(f.fd, mut buf)
     if n < 0 {
         return error(wasi_error_to_string(-n, f.path))
     }
@@ -460,7 +488,7 @@ pub fn (f File) write(data: []u8) -> i32 ! string {
     if !f.is_open {
         return error("attempt to write to closed file")
     }
-    let n = wasi.fd_write_raw(f.fd, data)
+    let n = wasi::fd_write_raw(f.fd, data)
     if n < 0 {
         return error(wasi_error_to_string(-n, f.path))
     }
@@ -483,7 +511,7 @@ pub fn (f File) flush() -> bool ! string {
     if !f.is_open {
         return error("attempt to sync closed file")
     }
-    let errno = wasi.fd_sync_raw(f.fd)
+    let errno = wasi::fd_sync_raw(f.fd)
     if errno != 0 {
         return error(wasi_error_to_string(errno, f.path))
     }
@@ -494,7 +522,7 @@ pub fn (f File) seek(offset: i32, whence: i32) -> i32 ! string {
     if !f.is_open {
         return error("attempt to seek in closed file")
     }
-    let pos = wasi.fd_seek_raw(f.fd, offset, whence)
+    let pos = wasi::fd_seek_raw(f.fd, offset, whence)
     if pos < 0 {
         return error(wasi_error_to_string(-pos, f.path))
     }
@@ -511,9 +539,11 @@ pub fn (f File) size() -> i32 ! string {
         return error("attempt to query size of closed file")
     }
     // WASI filestat is 64 bytes. Size is the u64 at byte offset 32, which is
+
     // the low word of element 8 in a [16]i32 buffer.
+
     let mut stat_buf = [16]i32{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
-    let errno = wasi.fd_filestat_raw(f.fd, mut stat_buf)
+    let errno = wasi::fd_filestat_raw(f.fd, mut stat_buf)
     if errno != 0 {
         return error(wasi_error_to_string(errno, f.path))
     }
@@ -525,7 +555,7 @@ pub fn (mut f File) close() -> bool ! string {
         return true
     }
     f.is_open = false
-    let errno = wasi.fd_close_raw(f.fd)
+    let errno = wasi::fd_close_raw(f.fd)
     if errno != 0 {
         return error(wasi_error_to_string(errno, f.path))
     }
@@ -533,8 +563,11 @@ pub fn (mut f File) close() -> bool ! string {
 }
 
 // ============================================================================
+
 // 5. Metadata & Inspection
+
 // ============================================================================
+
 
 pub struct Metadata {
     size:       i32,
@@ -554,14 +587,17 @@ pub fn (m Metadata) is_empty() -> bool {
 pub fn metadata(path: string) -> Metadata ! string {
     let p = Path{ raw: move path }
     let mut stat_buf = [16]i32{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
-    let errno = wasi.path_filestat_raw(p.raw, mut stat_buf)
+    let errno = wasi::path_filestat_raw(p.raw, mut stat_buf)
     if errno != 0 {
         return error(wasi_error_to_string(errno, p.raw))
     }
 
     // WASI filestat layout:
+
     //   byte 16: file type (3 directory, 4 regular file, 7 symlink)
+
     //   byte 32: size (u64)
+
     let filetype_raw = stat_buf[4] & 255
     return Metadata{
         size:       stat_buf[8],
@@ -598,8 +634,11 @@ pub fn file_size(path: string) -> i32 ! string {
 }
 
 // ============================================================================
+
 // 6. Directory Operations
+
 // ============================================================================
+
 
 pub struct DirEntry {
     name:    string,
@@ -618,7 +657,7 @@ pub fn (d DirEntry) full_path() -> string {
 
 pub fn create_dir(dir_path: string) -> bool ! string {
     let p = Path{ raw: move dir_path }
-    let errno = wasi.path_create_dir_raw(p.raw)
+    let errno = wasi::path_create_dir_raw(p.raw)
     if errno != 0 {
         return error(wasi_error_to_string(errno, p.raw))
     }
@@ -645,7 +684,7 @@ pub fn create_dir_all(dir_path: string) -> bool ! string {
 
 pub fn remove_file(path: string) -> bool ! string {
     let p = Path{ raw: move path }
-    let errno = wasi.path_unlink_raw(p.raw)
+    let errno = wasi::path_unlink_raw(p.raw)
     if errno != 0 {
         return error(wasi_error_to_string(errno, p.raw))
     }
@@ -654,7 +693,7 @@ pub fn remove_file(path: string) -> bool ! string {
 
 pub fn remove_dir(dir_path: string) -> bool ! string {
     let p = Path{ raw: move dir_path }
-    let errno = wasi.path_remove_dir_raw(p.raw)
+    let errno = wasi::path_remove_dir_raw(p.raw)
     if errno != 0 {
         return error(wasi_error_to_string(errno, p.raw))
     }
@@ -662,8 +701,11 @@ pub fn remove_dir(dir_path: string) -> bool ! string {
 }
 
 // ============================================================================
+
 // 7. High-Level Convenience Functions
+
 // ============================================================================
+
 
 pub fn open(path: string) -> File ! string {
     let mut opts = open_options()

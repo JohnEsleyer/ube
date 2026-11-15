@@ -174,6 +174,31 @@ func (p *Parser) parsePostfix() Expr {
 			loc := p.advance().Loc
 			targetType := p.parseType()
 			node = &CastExpr{At: loc, TargetType: targetType, Expr: node}
+		} else if p.check(TokenColonColon) {
+			loc := p.advance().Loc
+			member := p.expect(TokenIdent, "Expected identifier after '::'").Val
+			if id, ok := node.(*IdentExpr); ok {
+				qualified := id.Name + "." + member
+				if p.check(TokenLBrace) && member[0] >= 'A' && member[0] <= 'Z' {
+					p.advance() // consume '{'
+					var fields []FieldInit
+					for !p.check(TokenRBrace) && !p.check(TokenEOF) {
+						fName := p.expect(TokenIdent, "Expected field name").Val
+						p.expect(TokenColon, "Expected ':'")
+						fVal := p.parseExpr()
+						fields = append(fields, FieldInit{Name: fName, Val: fVal})
+						if p.check(TokenComma) {
+							p.advance()
+						}
+					}
+					p.expect(TokenRBrace, "Expected '}' closing struct literal")
+					node = &StructInitExpr{At: loc, Name: qualified, Fields: fields}
+				} else {
+					node = &IdentExpr{At: loc, Name: qualified}
+				}
+			} else {
+				p.errorAt(loc, "left side of '::' must be a package identifier")
+			}
 		} else if p.check(TokenDot) {
 			loc := p.advance().Loc
 			var member string
@@ -182,23 +207,7 @@ func (p *Parser) parsePostfix() Expr {
 			} else {
 				member = p.expect(TokenIdent, "Expected member name").Val
 			}
-			if id, ok := node.(*IdentExpr); ok && member[0] >= 'A' && member[0] <= 'Z' && p.check(TokenLBrace) {
-				p.advance() // consume '{'
-				var fields []FieldInit
-				for !p.check(TokenRBrace) && !p.check(TokenEOF) {
-					fName := p.expect(TokenIdent, "Expected field name").Val
-					p.expect(TokenColon, "Expected ':'")
-					fVal := p.parseExpr()
-					fields = append(fields, FieldInit{Name: fName, Val: fVal})
-					if p.check(TokenComma) {
-						p.advance()
-					}
-				}
-				p.expect(TokenRBrace, "Expected '}' closing struct literal")
-				node = &StructInitExpr{At: loc, Name: id.Name + "." + member, Fields: fields}
-			} else {
-				node = &MemberExpr{At: loc, Target: node, Member: member}
-			}
+			node = &MemberExpr{At: loc, Target: node, Member: member}
 		} else if p.check(TokenLBracket) {
 			loc := p.advance().Loc
 			var idx Expr
@@ -480,43 +489,13 @@ func (p *Parser) parsePrimary() Expr {
 		idTok := p.advance()
 		qualifiedName := false
 
-		// Qualified struct/type initializer: `module.Type{...}` or
-		// `module.Type[T]{...}`. Calls such as `module.fn(...)` stay as
-		// MemberExpr nodes so the typechecker can resolve the module alias.
-		if p.check(TokenDot) && p.peek(1).Type == TokenIdent {
-			savedPos := p.pos
-			p.advance()
+		// Qualified struct/type initializer or call: `module::Type{...}`,
+		// `module::fn(...)`, or `module::Type[T]{...}`.
+		if p.check(TokenColonColon) && p.peek(1).Type == TokenIdent {
+			p.advance() // consume '::'
 			member := p.advance().Val
-			qualified := idTok.Val + "." + member
-			// A struct literal name starts with an uppercase letter. Requiring
-			// that here avoids mistaking `value.field { ... }` (a member lookup
-			// followed by an if/while block) for `module.Type { ... }`.
-			useQualified := member[0] >= 'A' && member[0] <= 'Z' && p.check(TokenLBrace)
-			if !useQualified && p.check(TokenLBracket) {
-				depth := 0
-				for i := p.pos; i < len(p.tokens); i++ {
-					if p.tokens[i].Type == TokenLBracket {
-						depth++
-					} else if p.tokens[i].Type == TokenRBracket {
-						depth--
-						if depth == 0 {
-							if i+1 < len(p.tokens) {
-								next := p.tokens[i+1].Type
-								useQualified = next == TokenLParen || next == TokenLBrace
-							}
-							break
-						}
-					} else if p.tokens[i].Type == TokenEOF || p.tokens[i].Type == TokenSemicolon {
-						break
-					}
-				}
-			}
-			if useQualified {
-				idTok.Val = qualified
-				qualifiedName = true
-			} else {
-				p.pos = savedPos
-			}
+			idTok.Val = idTok.Val + "." + member
+			qualifiedName = true
 		}
 
 		// Generic struct init or generic call: Name[T1, T2]{...} or Name[T1, T2](...)

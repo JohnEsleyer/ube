@@ -4,7 +4,7 @@ import "std/env"
 
 fn assert(cond: bool) {
     if !cond {
-        env.exit(1)
+        env::exit(1)
     }
 }
 

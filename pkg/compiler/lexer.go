@@ -114,6 +114,12 @@ func (l *Lexer) Tokenize() ([]Token, error) {
 		}
 
 		loc := SourceLocation{File: l.file, Line: l.line, Col: l.col}
+		if ch == ':' && l.peek(1) == ':' {
+			l.advance()
+			l.advance()
+			tokens = append(tokens, Token{Type: TokenColonColon, Val: "::", Loc: loc})
+			continue
+		}
 		if ch == '.' && l.peek(1) == '.' {
 			l.advance()
 			l.advance()

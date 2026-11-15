@@ -122,19 +122,19 @@ import "std/env" as env
 import "std/random" as random
 
 fn main() {
-	let handle = wasi.wasi_stdout()
-	let preopen = fs.PREOPEN_BASE_FD()
-	let stream = io.stdout()
-	let closed = stream.is_closed(wasi.WASI_02_STREAM_CLOSED())
+	let handle = wasi::wasi_stdout()
+	let preopen = fs::PREOPEN_BASE_FD()
+	let stream = io::stdout()
+	let closed = stream.is_closed(wasi::WASI_02_STREAM_CLOSED())
 	stream.close()
-	wasi.resource_drop_output_stream(handle)
+	wasi::resource_drop_output_stream(handle)
 
-	let out = io.io_stdout()
+	let out = io::io_stdout()
 	let _io = out.write_line("io works") or_else 0
-	let _time = time.unix_now()
-	let _env = env.args()
-	let _rand = random.entropy_u64()
-	let p = fs.path_join("dir", "file.txt")
+	let _time = time::unix_now()
+	let _env = env::args()
+	let _rand = random::entropy_u64()
+	let p = fs::path_join("dir", "file.txt")
 	println(preopen)
 	println(closed)
 	println(p)
@@ -167,9 +167,9 @@ func TestWasi2ExecuteWithWasmtimeIfAvailable(t *testing.T) {
 import "std/fs" as fs
 
 fn main() -> i32 ! string {
-	fs.write_string("wasi2_test.txt", "hello component")?
-	let got = fs.read_to_string("wasi2_test.txt")?
-	fs.remove_file("wasi2_test.txt")?
+	fs::write_string("wasi2_test.txt", "hello component")?
+	let got = fs::read_to_string("wasi2_test.txt")?
+	fs::remove_file("wasi2_test.txt")?
 	println(got)
 	return 0
 }

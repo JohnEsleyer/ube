@@ -4,7 +4,7 @@ import "std/env"
 
 fn assert(cond: bool) {
     if !cond {
-        env.exit(1)
+        env::exit(1)
     }
 }
 
@@ -37,6 +37,7 @@ fn test_multiple_defers() {
         assert(c.val == 0)
     }
     // LIFO execution: c.add(5) runs first (c.val=5), then c.mul(2) runs (c.val=10)
+
     assert(c.val == 10)
 }
 

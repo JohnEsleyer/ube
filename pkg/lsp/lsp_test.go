@@ -2,6 +2,8 @@
 package lsp
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -12,7 +14,7 @@ func TestLSP_CompletionKeywords(t *testing.T) {
 fn main() {
     l
 }`
-	items := CompletionItems(source, lspPosition{Line: 2, Character: 5})
+	items := CompletionItems("file:///main.ube", source, lspPosition{Line: 2, Character: 5})
 	if len(items) == 0 {
 		t.Fatal("expected completions, got empty list")
 	}
@@ -36,7 +38,7 @@ fn main() {
     let mut s = []i32{}
     s.
 }`
-	items := CompletionItems(source, lspPosition{Line: 4, Character: 6})
+	items := CompletionItems("file:///main.ube", source, lspPosition{Line: 4, Character: 6})
 	foundPush := false
 	foundPop := false
 	for _, item := range items {
@@ -130,7 +132,7 @@ fn main() {
 
 func TestLSP_Completion_PackageLineZero(t *testing.T) {
 	source := `p`
-	items := CompletionItems(source, lspPosition{Line: 0, Character: 1})
+	items := CompletionItems("file:///main.ube", source, lspPosition{Line: 0, Character: 1})
 	found := false
 	for _, item := range items {
 		if label, ok := item["label"].(string); ok && label == "package main" {
@@ -145,7 +147,7 @@ func TestLSP_Completion_PackageLineZero(t *testing.T) {
 
 func TestLSP_Completion_ImportPath(t *testing.T) {
 	source := "package main\n\nimport \""
-	items := CompletionItems(source, lspPosition{Line: 2, Character: 8})
+	items := CompletionItems("file:///main.ube", source, lspPosition{Line: 2, Character: 8})
 	foundMath, foundFS := false, false
 	for _, item := range items {
 		if label, ok := item["label"].(string); ok {
@@ -268,5 +270,45 @@ fn test_qualified_struct_instantiation_with_very_long_function_name() {
 
 	for _, s := range syms {
 		validateSymbol(s)
+	}
+}
+
+func TestLSP_Completion_PackageScopeColonColon(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.ube")
+	uri := "file://" + path
+	source := "package main\n\nimport \"std/math\"\n\nfn main() {\n    let x = math::\n}\n"
+	if err := os.WriteFile(path, []byte(source), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Cursor right after the second ':' of "math::" on line 5 (0-based).
+	items := CompletionItems(uri, source, lspPosition{Line: 5, Character: 18})
+	found := false
+	for _, item := range items {
+		if label, ok := item["label"].(string); ok && label == "clamp" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("expected 'clamp' in math:: completions, got %d items", len(items))
+	}
+}
+
+func TestLSP_Hover_ScopeColonColonQualifiedMember(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.ube")
+	uri := "file://" + path
+	source := "package main\n\nimport \"std/math\"\n\nfn main() {\n    let x = math::clamp(5, 0, 10)\n}\n"
+	if err := os.WriteFile(path, []byte(source), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := Hover(uri, source, lspPosition{Line: 5, Character: 23})
+	if res == nil {
+		t.Fatal("expected hover for math::clamp")
+	}
+	val := res.(map[string]any)["contents"].(map[string]string)["value"]
+	if !strings.Contains(val, "clamp") || !strings.Contains(val, "math") {
+		t.Errorf("expected math package hover for clamp, got: %s", val)
 	}
 }
