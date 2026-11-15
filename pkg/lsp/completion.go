@@ -42,16 +42,12 @@ func CompletionItems(uri, source string, p lspPosition) []map[string]any {
 		}
 	}
 
-	if strings.HasSuffix(prefix, ".") || strings.HasSuffix(prefix, "::") {
-		sep := "."
-		if strings.HasSuffix(prefix, "::") {
-			sep = "::"
-		}
-		beforeDot := strings.TrimSuffix(prefix, sep)
+	if strings.HasSuffix(prefix, "::") {
+		beforeSep := strings.TrimSuffix(prefix, "::")
 		qualifier := ""
-		for i := len(beforeDot) - 1; i >= 0; i-- {
-			if isWord(beforeDot[i]) {
-				qualifier = string(beforeDot[i]) + qualifier
+		for i := len(beforeSep) - 1; i >= 0; i-- {
+			if isWord(beforeSep[i]) {
+				qualifier = string(beforeSep[i]) + qualifier
 			} else {
 				break
 			}
@@ -75,6 +71,10 @@ func CompletionItems(uri, source string, p lspPosition) []map[string]any {
 				return pkgItems
 			}
 		}
+		return nil
+	}
+
+	if strings.HasSuffix(prefix, ".") {
 		items = append(items,
 			map[string]any{"label": "len", "kind": 10, "detail": "length (i32)"},
 			map[string]any{"label": "cap", "kind": 10, "detail": "capacity (i32)"},

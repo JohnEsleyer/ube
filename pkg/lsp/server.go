@@ -375,12 +375,6 @@ func extractWordAndQualifier(line string, col int) (string, string) {
 			qa--
 		}
 		qualifier = line[qa : a-2]
-	} else if a > 1 && line[a-1] == '.' {
-		qa := a - 1
-		for qa > 0 && isWord(line[qa-1]) {
-			qa--
-		}
-		qualifier = line[qa : a-1]
 	}
 	return word, qualifier
 }

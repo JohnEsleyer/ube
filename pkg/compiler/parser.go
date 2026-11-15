@@ -519,10 +519,8 @@ func (p *Parser) parseType() UbeType {
 			p.advance()
 			idName += "." + p.expect(TokenIdent, "Expected type name after '::'").Val
 		}
-		// Also support legacy '.' in type annotations if encountered during transition
-		for p.check(TokenDot) {
-			p.advance()
-			idName += "." + p.expect(TokenIdent, "Expected type name after '.'").Val
+		if p.check(TokenDot) && p.peek(1).Type == TokenIdent {
+			p.errorAt(p.peek(0).Loc, fmt.Sprintf("cannot reference package type with '.'; use '%s::%s' instead", idName, p.peek(1).Val))
 		}
 		if p.check(TokenLBracket) {
 			p.advance()

@@ -804,8 +804,8 @@ package main
 import "../geometry" as geo
 
 fn main() {
-    let r = geo.Rect{ width: 10, height: 5 }
-    println(geo.area(r)) // 50
+    let r = geo::Rect{ width: 10, height: 5 }
+    println(geo::area(r)) // 50
 }
 ```
 
@@ -821,13 +821,13 @@ import "std/io"
 import "std/wasi"
 
 fn main() {
-    let val = math.clamp(15, 0, 10) // 10
+    let val = math::clamp(15, 0, 10) // 10
     println(val)
 
-    let trimmed = str.str_trim("   systems   ")
+    let trimmed = str::str_trim("   systems   ")
     println(trimmed)
 
-    let mut stack = collections.stack_new[i32]()
+    let mut stack = collections::stack_new[i32]()
     stack.push(100)
     println(stack.pop() or_else 0) // 100
 }

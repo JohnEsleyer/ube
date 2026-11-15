@@ -191,10 +191,10 @@ func TestLSP_DocumentSymbols_PackageKind(t *testing.T) {
 }
 
 func TestLSP_SignatureHelp_QualifiedCall(t *testing.T) {
-	source := "package main\n\nimport \"std/math\" as math\n\nfn main() {\n    math.clamp(10, \n}"
-	sig := SignatureHelp(source, lspPosition{Line: 5, Character: 19})
+	source := "package main\n\nimport \"std/math\" as math\n\nfn main() {\n    math::clamp(10, \n}"
+	sig := SignatureHelp(source, lspPosition{Line: 5, Character: 20})
 	if sig == nil {
-		t.Fatal("expected signature help for math.clamp, got nil")
+		t.Fatal("expected signature help for math::clamp, got nil")
 	}
 	sigs := sig.(map[string]any)["signatures"].([]signatureInformation)
 	if len(sigs) == 0 || !strings.Contains(sigs[0].Label, "clamp") {

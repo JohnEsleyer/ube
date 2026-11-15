@@ -37,12 +37,6 @@ func Hover(uri, source string, p lspPosition) any {
 			qa--
 		}
 		qualifier = line[qa : a-2]
-	} else if a > 1 && line[a-1] == '.' {
-		qa := a - 1
-		for qa > 0 && isWord(line[qa-1]) {
-			qa--
-		}
-		qualifier = line[qa : a-1]
 	}
 
 	builtins := map[string]string{
@@ -262,7 +256,7 @@ func hoverFn(d *compiler.FnDecl, qualifier string) any {
 	}
 	name := shortName(d.Name)
 	if qualifier != "" {
-		name = qualifier + "." + name
+		name = qualifier + "::" + name
 	}
 	sig := fmt.Sprintf("```ube\n%sfn %s%s(%s) -> %s\n```", pub, recv, name, strings.Join(params, ", "), ret)
 	if d.Package != "" {
@@ -286,7 +280,7 @@ func hoverStruct(d *compiler.StructDecl, qualifier string) any {
 	}
 	name := shortName(d.Name)
 	if qualifier != "" {
-		name = qualifier + "." + name
+		name = qualifier + "::" + name
 	}
 	code := fmt.Sprintf("```ube\n%sstruct %s {\n%s\n}\n```", pub, name, strings.Join(fields, "\n"))
 	if d.Package != "" {
@@ -314,7 +308,7 @@ func hoverEnum(d *compiler.EnumDecl, qualifier string) any {
 	}
 	name := shortName(d.Name)
 	if qualifier != "" {
-		name = qualifier + "." + name
+		name = qualifier + "::" + name
 	}
 	code := fmt.Sprintf("```ube\n%senum %s {\n%s\n}\n```", pub, name, strings.Join(variants, "\n"))
 	if d.Package != "" {
@@ -348,7 +342,7 @@ func hoverTrait(d *compiler.TraitDecl, qualifier string) any {
 	}
 	name := shortName(d.Name)
 	if qualifier != "" {
-		name = qualifier + "." + name
+		name = qualifier + "::" + name
 	}
 	code := fmt.Sprintf("```ube\n%strait %s {\n%s\n}\n```", pub, name, strings.Join(methods, "\n"))
 	if d.Package != "" {

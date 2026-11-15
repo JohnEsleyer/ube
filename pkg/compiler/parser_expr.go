@@ -207,6 +207,11 @@ func (p *Parser) parsePostfix() Expr {
 			} else {
 				member = p.expect(TokenIdent, "Expected member name").Val
 			}
+			if p.check(TokenLBrace) && member[0] >= 'A' && member[0] <= 'Z' {
+				if id, ok := node.(*IdentExpr); ok {
+					p.errorAt(loc, fmt.Sprintf("cannot instantiate package struct with '.'; use '%s::%s{...}' instead", id.Name, member))
+				}
+			}
 			node = &MemberExpr{At: loc, Target: node, Member: member}
 		} else if p.check(TokenLBracket) {
 			loc := p.advance().Loc

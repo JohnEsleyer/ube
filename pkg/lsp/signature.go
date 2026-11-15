@@ -48,14 +48,12 @@ func SignatureHelp(source string, p lspPosition) any {
 		return nil
 	}
 
-	// Recover the qualified callee (alias.member) from the text before '('.
-	// The scan above stops at '.', so math.clamp would otherwise be seen as
-	// clamp only.
+	// Recover the qualified callee (alias::member) from the text before '('.
 	if q := strings.TrimSpace(fnPart); q != "" {
 		start := len(q)
 		for start > 0 {
 			c := q[start-1]
-			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' {
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ':' {
 				start--
 			} else {
 				break
@@ -68,9 +66,9 @@ func SignatureHelp(source string, p lspPosition) any {
 
 	commaCount := strings.Count(sub[lastOpen:], ",")
 
-	if strings.Contains(fnName, ".") {
+	if strings.Contains(fnName, "::") {
 		if prog, err := getProgram("", source); err == nil && prog != nil {
-			parts := strings.SplitN(fnName, ".", 2)
+			parts := strings.SplitN(fnName, "::", 2)
 			qualifier, member := parts[0], parts[1]
 			canonicalPkg := prog.ModuleAliases[qualifier]
 			if canonicalPkg == "" {
@@ -152,9 +150,11 @@ func SignatureHelp(source string, p lspPosition) any {
 	var params []paramInfo
 	var label string
 
-	// Strip a package qualifier so math.clamp resolves to the clamp entry.
+	// Strip a package qualifier so math::clamp resolves to the clamp entry.
 	lookupKey := fnName
-	if i := strings.LastIndexByte(lookupKey, '.'); i >= 0 {
+	if i := strings.LastIndex(lookupKey, "::"); i >= 0 {
+		lookupKey = lookupKey[i+2:]
+	} else if i := strings.LastIndexByte(lookupKey, '.'); i >= 0 {
 		lookupKey = lookupKey[i+1:]
 	}
 

@@ -164,3 +164,53 @@ fn main() {
 		t.Fatalf("emitted wasm too small: %d bytes", len(wasmBytes))
 	}
 }
+
+func TestParser_RejectPackageAccessWithDot(t *testing.T) {
+	// 1. Calling package function with dot
+	callSrc := `package main
+import "std/math" as math
+fn main() {
+    let x = math.clamp(1, 0, 2)
+}
+`
+	loader := compiler.NewModuleLoader()
+	prog, err := loader.LoadSource("main.ube", callSrc)
+	if err == nil {
+		err = compiler.NewTypechecker().Check(prog)
+	}
+	if err == nil || !strings.Contains(err.Error(), "cannot access package member 'clamp' with '.'; use 'math::clamp' instead") {
+		t.Fatalf("expected package access with '.' rejection, got: %v", err)
+	}
+
+	// 2. Initializing package struct with dot
+	structSrc := `package main
+import "./math_helpers" as mh
+fn main() {
+    let s = mh.Stats{ min: 1, max: 2, count: 3 }
+}
+`
+	tokens, err := compiler.NewLexer("main.ube", structSrc).Tokenize()
+	if err != nil {
+		t.Fatalf("lex error: %v", err)
+	}
+	_, err = compiler.NewParser(tokens).ParseProgram()
+	if err == nil || !strings.Contains(err.Error(), "cannot instantiate package struct with '.'; use 'mh::Stats{...}' instead") {
+		t.Fatalf("expected struct init with '.' rejection, got: %v", err)
+	}
+
+	// 3. Package type annotation with dot
+	typeSrc := `package main
+import "./math_helpers" as mh
+fn main() {
+    let s: mh.Stats = mh::Stats{ min: 1, max: 2, count: 3 }
+}
+`
+	tokens, err = compiler.NewLexer("main.ube", typeSrc).Tokenize()
+	if err != nil {
+		t.Fatalf("lex error: %v", err)
+	}
+	_, err = compiler.NewParser(tokens).ParseProgram()
+	if err == nil || !strings.Contains(err.Error(), "cannot reference package type with '.'; use 'mh::Stats' instead") {
+		t.Fatalf("expected package type with '.' rejection, got: %v", err)
+	}
+}
