@@ -19,7 +19,7 @@ func run(args []string) error {
 	var programArgs []string
 	memTrace := false
 	ai := false
-	runTarget := "wasi1"
+	runTarget := "wasi2"
 
 	runOptLevel := ""
 	for i := 0; i < len(args); i++ {
@@ -110,29 +110,25 @@ func run(args []string) error {
 
 	fmt.Printf("%s %s %s\n", paint("◆", colorPurpleBold), paint("Compiled", colorPurple), paint(fmt.Sprintf("%s (%s)", fileName, elapsed), colorDim))
 
-	// Run in-process via embedded Wasmtime (Cranelift JIT) for core modules, or fallback to runtime CLI for components.
-	var runErr error
-	if runTarget == "wasi2" {
-		runErr = fmt.Errorf("wasi2 component target requires external wasmtime runtime")
-	} else {
-		runErr = runWasmtimeInProcessWithTracker(wasmPath, programArgs, tracker)
-		if tracker != nil {
-			tracker.PrintReport(ai)
-		}
-	}
-	if runErr != nil {
-		// In-process execution failed; fall back to an external runtime or native binary.
-		if cmd, cmdErr := wasmRuntimeCommand(wasmPath, programArgs); cmdErr == nil {
-			cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-			if execErr := cmd.Run(); execErr != nil {
-				if e, ok := execErr.(*exec.ExitError); ok {
-					return exitCodeError{e.ExitCode()}
-				}
-				return execErr
+	// Execute via wasmtime runtime with native component-model support
+	cmd, cmdErr := wasmRuntimeCommand(wasmPath, programArgs)
+	if cmdErr != nil {
+		if runTarget == "wasi1" {
+			runErr := runWasmtimeInProcessWithTracker(wasmPath, programArgs, tracker)
+			if tracker != nil {
+				tracker.PrintReport(ai)
 			}
-			return nil
+			return runErr
 		}
-		return runErr
+		return fmt.Errorf("wasmtime runtime required for WASI 0.2: %w\nInstall it via: curl https://wasmtime.dev/install.sh -sSf | bash", cmdErr)
+	}
+
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if execErr := cmd.Run(); execErr != nil {
+		if e, ok := execErr.(*exec.ExitError); ok {
+			return exitCodeError{e.ExitCode()}
+		}
+		return execErr
 	}
 	return nil
 }

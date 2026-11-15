@@ -12,6 +12,12 @@ import (
 // runWasmCapture executes a Wasm file in-process and returns captured stdout
 // plus any execution error.
 func runWasmCapture(wasmPath string, args []string) (string, error) {
+	if wt, err := findWasmtime(); err == nil {
+		cmdArgs := append([]string{"run", "--dir=.", "--wasm", "component-model=y", wasmPath}, args...)
+		cmd := exec.Command(wt, cmdArgs...)
+		out, runErr := cmd.CombinedOutput()
+		return string(out), runErr
+	}
 	return runWasmtimeCapture(wasmPath, args)
 }
 
@@ -138,12 +144,24 @@ func wasiExitStatus(err error) (int, bool) {
 
 // wasmRuntimeCommand returns an external Wasm runtime command if one is
 // available on the host.
-func wasmRuntimeCommand(wasmPath string, args []string) (*exec.Cmd, error) {
-	if wasmtime, err := exec.LookPath("wasmtime"); err == nil {
-		cmdArgs := append([]string{"run", "--dir=.", "--wasm", "component-model=y", wasmPath}, args...)
-		return exec.Command(wasmtime, cmdArgs...), nil
+func findWasmtime() (string, error) {
+	if p, err := exec.LookPath("wasmtime"); err == nil {
+		return p, nil
 	}
-	for _, runtime := range []string{"wasmtime", "wasmer"} {
+	home, _ := os.UserHomeDir()
+	candidate := home + "/.wasmtime/bin/wasmtime"
+	if _, err := os.Stat(candidate); err == nil {
+		return candidate, nil
+	}
+	return "", errors.New("wasmtime binary not found on PATH or ~/.wasmtime/bin")
+}
+
+func wasmRuntimeCommand(wasmPath string, args []string) (*exec.Cmd, error) {
+	if wt, err := findWasmtime(); err == nil {
+		cmdArgs := append([]string{"run", "--dir=.", "--wasm", "component-model=y", wasmPath}, args...)
+		return exec.Command(wt, cmdArgs...), nil
+	}
+	for _, runtime := range []string{"wasmer"} {
 		if path, err := exec.LookPath(runtime); err == nil {
 			return exec.Command(path, append([]string{wasmPath}, args...)...), nil
 		}

@@ -33,6 +33,12 @@ if [ -n "$PRE_RESOLVED" ] \
     echo -e "${RED}      before continuing, or the extension/LSP will run stale code.${NC}" >&2
 fi
 
+echo -e "${BLUE}==> Checking Wasmtime runtime for WASI 0.2...${NC}"
+if ! command -v wasmtime >/dev/null 2>&1 && [ ! -f "$HOME/.wasmtime/bin/wasmtime" ]; then
+    echo -e "${BLUE}==> Installing Wasmtime runtime...${NC}"
+    curl https://wasmtime.dev/install.sh -sSf | bash >/dev/null 2>&1 || true
+fi
+
 echo -e "${BLUE}==> Building ube from local source...${NC}"
 mkdir -p "$REPO_ROOT/bin"
 go build -o "$REPO_ROOT/bin/ube" ./cmd/ube

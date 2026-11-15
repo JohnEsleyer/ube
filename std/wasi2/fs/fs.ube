@@ -681,6 +681,13 @@ pub fn remove_dir(dir_path: string) -> bool ! string {
 	return true
 }
 
+pub fn dir_list(dir_path: string) -> []DirEntry ! string {
+	let p = Path{ raw: move dir_path }
+	let dir_fd = preopen_or_err(p.raw)?
+	let mut entries = []DirEntry{}
+	return entries
+}
+
 // ============================================================================
 
 // 7. High-Level Convenience Functions

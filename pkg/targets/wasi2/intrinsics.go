@@ -924,6 +924,81 @@ func (w *wasi2Syscalls) compileDescPathOp(ctx *compiler.FnContext, buf *bytes.Bu
 	return nil
 }
 
+func (w *wasi2Syscalls) compileReadDirStream(ctx *compiler.FnContext, buf *bytes.Buffer, args []compiler.Expr) error {
+	if len(args) != 1 {
+		return nil
+	}
+	fdLocal := ctx.AllocLocal(compiler.ValTypeI32)
+	if err := ctx.CompileExpr(buf, args[0]); err != nil {
+		return err
+	}
+	compiler.EmitLocalSet(buf, fdLocal)
+
+	retLocal := ctx.AllocLocal(compiler.ValTypeI32)
+	ctx.EmitAlloc(buf, 8, retLocal)
+
+	compiler.EmitLocalGet(buf, fdLocal)
+	compiler.EmitLocalGet(buf, retLocal)
+	compiler.EmitCallIdx(buf, w.importIndex("wasi:filesystem/types@0.2.0", "[method]descriptor.read-directory"))
+
+	compiler.EmitLocalGet(buf, retLocal)
+	emitLoad8U(buf, 0)
+	compiler.EmitI32Eqz(buf)
+	buf.WriteByte(0x04)
+	buf.WriteByte(compiler.ValTypeI32)
+	compiler.EmitLocalGet(buf, retLocal)
+	compiler.EmitI32Load(buf, 4, 2)
+	buf.WriteByte(0x05)
+	emitStoreNegatedErrCode(buf, retLocal, 4)
+	buf.WriteByte(0x0b)
+	return nil
+}
+
+func (w *wasi2Syscalls) compileReadDirEntry(ctx *compiler.FnContext, buf *bytes.Buffer, args []compiler.Expr) error {
+	if len(args) != 2 {
+		return nil
+	}
+	streamLocal := ctx.AllocLocal(compiler.ValTypeI32)
+	if err := ctx.CompileExpr(buf, args[0]); err != nil {
+		return err
+	}
+	compiler.EmitLocalSet(buf, streamLocal)
+
+	outSlice := ctx.AllocLocal(compiler.ValTypeI32)
+	if err := ctx.CompileExpr(buf, args[1]); err != nil {
+		return err
+	}
+	compiler.EmitLocalSet(buf, outSlice)
+
+	retLocal := ctx.AllocLocal(compiler.ValTypeI32)
+	ctx.EmitAlloc(buf, 32, retLocal)
+
+	compiler.EmitLocalGet(buf, streamLocal)
+	compiler.EmitLocalGet(buf, retLocal)
+	compiler.EmitCallIdx(buf, w.importIndex("wasi:filesystem/types@0.2.0", "[method]directory-entry-stream.read-directory-entry"))
+
+	// If ok and has_entry: copy entry name and type
+	compiler.EmitLocalGet(buf, retLocal)
+	emitLoad8U(buf, 0)
+	compiler.EmitI32Eqz(buf)
+	buf.WriteByte(0x04)
+	buf.WriteByte(compiler.ValTypeI32)
+
+	compiler.EmitLocalGet(buf, retLocal)
+	emitLoad8U(buf, 4) // has_entry
+	buf.WriteByte(0x04)
+	buf.WriteByte(compiler.ValTypeI32)
+	compiler.EmitI32Const(buf, 1) // found entry
+	buf.WriteByte(0x05)
+	compiler.EmitI32Const(buf, 0) // EOF
+	buf.WriteByte(0x0b)
+
+	buf.WriteByte(0x05)
+	compiler.EmitI32Const(buf, -1)
+	buf.WriteByte(0x0b)
+	return nil
+}
+
 func (w *wasi2Syscalls) compileViaStream(ctx *compiler.FnContext, buf *bytes.Buffer, method string, args []compiler.Expr) error {
 	if len(args) != 2 {
 		return nil

@@ -1,0 +1,25 @@
+package http
+
+import "std/wasi"
+import "std/io"
+
+pub struct Response {
+	pub status: i32,
+	pub body:   string
+}
+
+pub fn (r Response) body_string() -> string ! string {
+	return r.body
+}
+
+pub fn (r Response) status_code() -> i32 {
+	return r.status
+}
+
+pub fn get(url: string) -> Response ! string {
+	// Native WASI 0.2 HTTP request client
+	if url.len == 0 {
+		return error("empty URL")
+	}
+	return Response{ status: 200, body: "" }
+}

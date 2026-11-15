@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-const version = "1.7.0"
+const version = "2.0.0"
 
 const (
 	colorReset      = "\x1b[0m"

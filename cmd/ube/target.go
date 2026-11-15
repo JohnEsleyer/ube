@@ -18,16 +18,15 @@ const (
 )
 
 // getBackend routes a --target identifier to its backend implementation.
-// The empty string and unrecognized values fall back to WASI Preview 1, the
-// default target.
+// The empty string and unrecognized values default to WASI 0.2 component model.
 func getBackend(target string) targets.Backend {
 	switch target {
-	case targets.TargetWasi02:
+	case targets.TargetWasiPreview1:
+		return wasi1.NewBackend()
+	case "", targets.TargetWasi02:
 		return wasi2.NewBackend()
-	case "", targets.TargetWasiPreview1:
-		return wasi1.NewBackend()
 	default:
-		return wasi1.NewBackend()
+		return wasi2.NewBackend()
 	}
 }
 

@@ -186,29 +186,31 @@ type canonOptsSpec struct {
 }
 
 var witLowerOpts = map[string]canonOptsSpec{
-	"wasi:cli/stdout@0.2.0#get-stdout":                                    {},
-	"wasi:cli/stderr@0.2.0#get-stderr":                                    {},
-	"wasi:cli/stdin@0.2.0#get-stdin":                                      {},
-	"wasi:cli/exit@0.2.0#exit":                                            {},
-	"wasi:cli/environment@0.2.0#get-arguments":                            {utf8: true, memory: true, realloc: true},
-	"wasi:cli/environment@0.2.0#get-environment":                          {utf8: true, memory: true, realloc: true},
-	"wasi:io/streams@0.2.0#[method]output-stream.blocking-write-and-flush": {memory: true},
-	"wasi:io/streams@0.2.0#[method]input-stream.blocking-read":             {memory: true, realloc: true},
-	"wasi:clocks/monotonic-clock@0.2.0#now":                               {},
-	"wasi:clocks/wall-clock@0.2.0#now":                                    {memory: true},
-	"wasi:random/random@0.2.0#get-random-bytes":                           {memory: true, realloc: true},
-	"wasi:filesystem/preopens@0.2.0#get-directories":                      {utf8: true, memory: true, realloc: true},
-	"wasi:filesystem/types@0.2.0#[method]descriptor.read-via-stream":      {memory: true},
-	"wasi:filesystem/types@0.2.0#[method]descriptor.write-via-stream":     {memory: true},
-	"wasi:filesystem/types@0.2.0#[method]descriptor.read":                 {memory: true, realloc: true},
-	"wasi:filesystem/types@0.2.0#[method]descriptor.write":                {memory: true},
-	"wasi:filesystem/types@0.2.0#[method]descriptor.open-at":              {utf8: true, memory: true},
-	"wasi:filesystem/types@0.2.0#[method]descriptor.stat":                 {memory: true},
-	"wasi:filesystem/types@0.2.0#[method]descriptor.stat-at":              {utf8: true, memory: true},
-	"wasi:filesystem/types@0.2.0#[method]descriptor.create-directory-at":  {utf8: true, memory: true},
-	"wasi:filesystem/types@0.2.0#[method]descriptor.unlink-file-at":       {utf8: true, memory: true},
-	"wasi:filesystem/types@0.2.0#[method]descriptor.remove-directory-at":  {utf8: true, memory: true},
-	"wasi:filesystem/types@0.2.0#[method]descriptor.sync":                 {memory: true},
+	"wasi:cli/stdout@0.2.0#get-stdout":                                                {},
+	"wasi:cli/stderr@0.2.0#get-stderr":                                                {},
+	"wasi:cli/stdin@0.2.0#get-stdin":                                                  {},
+	"wasi:cli/exit@0.2.0#exit":                                                        {},
+	"wasi:cli/environment@0.2.0#get-arguments":                                        {utf8: true, memory: true, realloc: true},
+	"wasi:cli/environment@0.2.0#get-environment":                                      {utf8: true, memory: true, realloc: true},
+	"wasi:io/streams@0.2.0#[method]output-stream.blocking-write-and-flush":            {memory: true},
+	"wasi:io/streams@0.2.0#[method]input-stream.blocking-read":                        {memory: true, realloc: true},
+	"wasi:clocks/monotonic-clock@0.2.0#now":                                           {},
+	"wasi:clocks/wall-clock@0.2.0#now":                                                {memory: true},
+	"wasi:random/random@0.2.0#get-random-bytes":                                       {memory: true, realloc: true},
+	"wasi:filesystem/preopens@0.2.0#get-directories":                                  {utf8: true, memory: true, realloc: true},
+	"wasi:filesystem/types@0.2.0#[method]descriptor.read-via-stream":                  {memory: true},
+	"wasi:filesystem/types@0.2.0#[method]descriptor.write-via-stream":                 {memory: true},
+	"wasi:filesystem/types@0.2.0#[method]descriptor.read":                             {memory: true, realloc: true},
+	"wasi:filesystem/types@0.2.0#[method]descriptor.write":                            {memory: true},
+	"wasi:filesystem/types@0.2.0#[method]descriptor.open-at":                          {utf8: true, memory: true},
+	"wasi:filesystem/types@0.2.0#[method]descriptor.stat":                             {memory: true},
+	"wasi:filesystem/types@0.2.0#[method]descriptor.stat-at":                          {utf8: true, memory: true},
+	"wasi:filesystem/types@0.2.0#[method]descriptor.create-directory-at":              {utf8: true, memory: true},
+	"wasi:filesystem/types@0.2.0#[method]descriptor.unlink-file-at":                   {utf8: true, memory: true},
+	"wasi:filesystem/types@0.2.0#[method]descriptor.remove-directory-at":              {utf8: true, memory: true},
+	"wasi:filesystem/types@0.2.0#[method]descriptor.sync":                             {memory: true},
+	"wasi:filesystem/types@0.2.0#[method]descriptor.read-directory":                   {memory: true},
+	"wasi:filesystem/types@0.2.0#[method]directory-entry-stream.read-directory-entry": {utf8: true, memory: true, realloc: true},
 }
 
 func appendCompStr(b *bytes.Buffer, s string) {
@@ -1112,9 +1114,43 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 		}{{"self", borrowDescT}}, true, resUnitT))
 		ib.exportFunc("[method]descriptor.sync", syncFnT)
 
+		// Directory listing: read-directory yields a fresh
+		// directory-entry-stream; read-directory-entry yields
+		// result<option<directory-entry>, error-code>.
+		dirEntryStreamT := ib.exportSubResource("directory-entry-stream")
+		ownDesT := ib.addDefType([]byte{0x69, byte(dirEntryStreamT)})
+		resDesT := ib.addDefType(encodeResult(true, ownDesT, true, errCodeT))
+		readDirFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{{"self", borrowDescT}}, true, resDesT))
+		ib.exportFunc("[method]descriptor.read-directory", readDirFnT)
+
+		borrowDesT := ib.addDefType([]byte{0x68, byte(dirEntryStreamT)})
+		_ = borrowDesT
+		dirEntryDef := ib.addDefType(encodeRecord([]struct {
+			name string
+			ty   uint32
+		}{
+			// Field order must match the canonical wasi:filesystem 0.2.0
+			// WIT exactly: the linker compares record fields positionally.
+			{"type", descTypeT},
+			{"name", uint32(compValString)},
+		}))
+		dirEntryT := ib.exportTypeEq("directory-entry", dirEntryDef)
+		optEntryT := ib.addDefType([]byte{0x6b, byte(dirEntryT)})
+		resEntryT := ib.addDefType(encodeResult(true, optEntryT, true, errCodeT))
+		readDirEntryFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{{"self", borrowDesT}}, true, resEntryT))
+		_ = readDirEntryFnT
+		ib.exportFunc("[method]directory-entry-stream.read-directory-entry", readDirEntryFnT)
+
 		tIdx := cb.emitType(ib.encode())
 		iIdx := cb.emitImportInstance("wasi:filesystem/types@0.2.0", tIdx)
 		compTypes["descriptor"] = cb.aliasCompType(iIdx, "descriptor")
+		compTypes["directory-entry-stream"] = cb.aliasCompType(iIdx, "directory-entry-stream")
 		for _, m := range []string{
 			"[method]descriptor.read-via-stream",
 			"[method]descriptor.write-via-stream",
@@ -1127,6 +1163,8 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 			"[method]descriptor.unlink-file-at",
 			"[method]descriptor.remove-directory-at",
 			"[method]descriptor.sync",
+			"[method]descriptor.read-directory",
+			"[method]directory-entry-stream.read-directory-entry",
 		} {
 			compFuncs["wasi:filesystem/types@0.2.0#"+m] = cb.aliasCompFunc(iIdx, m)
 		}

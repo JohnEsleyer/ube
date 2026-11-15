@@ -84,6 +84,9 @@ func (w *wasi2Syscalls) RegisterImports(e *compiler.WasmEmitter) {
 	add("wasi:filesystem/types@0.2.0", "[method]descriptor.unlink-file-at", []byte{i32, i32, i32, i32}, []byte{})
 	add("wasi:filesystem/types@0.2.0", "[method]descriptor.remove-directory-at", []byte{i32, i32, i32, i32}, []byte{})
 	add("wasi:filesystem/types@0.2.0", "[method]descriptor.sync", []byte{i32, i32}, []byte{})
+	add("wasi:filesystem/types@0.2.0", "[method]descriptor.read-directory", []byte{i32, i32}, []byte{})
+	add("wasi:filesystem/types@0.2.0", "[method]directory-entry-stream.read-directory-entry", []byte{i32, i32}, []byte{})
+	add("wasi:filesystem/types@0.2.0", "[resource-drop]directory-entry-stream", []byte{i32}, []byte{})
 	add("wasi:filesystem/types@0.2.0", "[resource-drop]descriptor", []byte{i32}, []byte{})
 }
 
@@ -157,6 +160,10 @@ func (w *wasi2Syscalls) CompileIntrinsic(ctx *compiler.FnContext, buf *bytes.Buf
 		return true, w.compileDescPathOp(ctx, buf, "[method]descriptor.unlink-file-at", args)
 	case "wasi2_remove_dir_at_raw":
 		return true, w.compileDescPathOp(ctx, buf, "[method]descriptor.remove-directory-at", args)
+	case "wasi2_read_dir_stream_raw":
+		return true, w.compileReadDirStream(ctx, buf, args)
+	case "wasi2_read_dir_entry_raw":
+		return true, w.compileReadDirEntry(ctx, buf, args)
 	case "wasi2_read_via_stream_raw":
 		return true, w.compileViaStream(ctx, buf, "[method]descriptor.read-via-stream", args)
 	case "wasi2_write_via_stream_raw":

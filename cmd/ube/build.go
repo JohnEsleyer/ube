@@ -14,7 +14,7 @@ import (
 )
 
 var buildOptLevel string
-var buildTarget string = "wasi1"
+var buildTarget string = "wasi2"
 
 func optimizeWasmFile(wasmPath, optLevel string) (bool, error) {
 	if optLevel == "" {
@@ -110,7 +110,7 @@ func parseBuildArgs(args []string) (file, output string, ai bool, err error) {
 	file = "."
 	targetSet := false
 	output = ""
-	buildTarget = "wasi1"
+	buildTarget = "wasi2"
 	for i := 0; i < len(args); i++ {
 		switch {
 		case args[i] == "-o":

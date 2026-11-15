@@ -30,6 +30,12 @@ install_dir="${UBE_INSTALL_DIR:-$HOME/.ube}"
 bin_dir="${UBE_BIN_DIR:-$install_dir/bin}"
 mkdir -p "$bin_dir"
 
+printf '%s==>%s Ensuring Wasmtime runtime is installed for WASI 0.2...\n' "$cyan" "$reset"
+if ! command -v wasmtime >/dev/null 2>&1 && [ ! -f "$HOME/.wasmtime/bin/wasmtime" ]; then
+    printf '  Installing wasmtime CLI...\n'
+    curl https://wasmtime.dev/install.sh -sSf | bash >/dev/null 2>&1 || true
+fi
+
 printf '%s==>%s Building Ube WebAssembly toolchain...\n' "$cyan" "$reset"
 (cd "$temp_dir/ube" && go build -trimpath -ldflags='-s -w' -o "$bin_dir/ube" ./cmd/ube)
 
