@@ -176,6 +176,8 @@ const (
 	compValU8     byte = 0x7d
 	compValU32    byte = 0x79
 	compValU64    byte = 0x77
+	compValF32    byte = 0x76
+	compValF64    byte = 0x75
 	compValString byte = 0x73
 )
 
@@ -186,6 +188,10 @@ type canonOptsSpec struct {
 }
 
 var witLowerOpts = map[string]canonOptsSpec{
+	"ube:graphics/window@0.2.0#create-window":                                         {utf8: true, memory: true},
+	"ube:graphics/gpu@0.2.0#setup":                                                    {},
+	"ube:graphics/gpu@0.2.0#set-vertices":                                             {memory: true},
+	"ube:graphics/gpu@0.2.0#draw-frame":                                               {},
 	"wasi:cli/stdout@0.2.0#get-stdout":                                                {},
 	"wasi:cli/stderr@0.2.0#get-stderr":                                                {},
 	"wasi:cli/stdin@0.2.0#get-stdin":                                                  {},
@@ -792,8 +798,8 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 	neededMod := map[string]bool{}
 
 	for _, imp := range parsed.imports {
-		if !strings.HasPrefix(imp.module, "wasi:") {
-			return nil, fmt.Errorf("wasi2: cannot package non-WASI core import %s.%s into a WASI 0.2 component", imp.module, imp.name)
+		if !strings.HasPrefix(imp.module, "wasi:") && !strings.HasPrefix(imp.module, "ube:") {
+			return nil, fmt.Errorf("wasi2: cannot package non-WASI/non-Ube core import %s.%s into a WASI 0.2 component", imp.module, imp.name)
 		}
 		neededMod[imp.module] = true
 		if _, isDrop := isDropName(imp.name); isDrop {
@@ -1181,6 +1187,59 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 		tIdx := cb.emitType(ib.encode())
 		iIdx := cb.emitImportInstance("wasi:filesystem/preopens@0.2.0", tIdx)
 		compFuncs["wasi:filesystem/preopens@0.2.0#get-directories"] = cb.aliasCompFunc(iIdx, "get-directories")
+	}
+
+	if neededMod["ube:graphics/window@0.2.0"] {
+		var ib instTypeBuilder
+		fnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"width", uint32(compValU32)},
+			{"height", uint32(compValU32)},
+			{"title", uint32(compValString)},
+		}, false, 0))
+		ib.exportFunc("create-window", fnT)
+		tIdx := cb.emitType(ib.encode())
+		iIdx := cb.emitImportInstance("ube:graphics/window@0.2.0", tIdx)
+		compFuncs["ube:graphics/window@0.2.0#create-window"] = cb.aliasCompFunc(iIdx, "create-window")
+	}
+
+	if neededMod["ube:graphics/gpu@0.2.0"] {
+		var ib instTypeBuilder
+		setupFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"width", uint32(compValU32)},
+			{"height", uint32(compValU32)},
+		}, false, 0))
+		ib.exportFunc("setup", setupFnT)
+
+		listF32T := ib.addDefType([]byte{0x70, compValF32})
+		setVerticesFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"data", listF32T},
+		}, false, 0))
+		ib.exportFunc("set-vertices", setVerticesFnT)
+
+		drawFrameFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"r", uint32(compValF64)},
+			{"g", uint32(compValF64)},
+			{"b", uint32(compValF64)},
+		}, false, 0))
+		ib.exportFunc("draw-frame", drawFrameFnT)
+
+		tIdx := cb.emitType(ib.encode())
+		iIdx := cb.emitImportInstance("ube:graphics/gpu@0.2.0", tIdx)
+		compFuncs["ube:graphics/gpu@0.2.0#setup"] = cb.aliasCompFunc(iIdx, "setup")
+		compFuncs["ube:graphics/gpu@0.2.0#set-vertices"] = cb.aliasCompFunc(iIdx, "set-vertices")
+		compFuncs["ube:graphics/gpu@0.2.0#draw-frame"] = cb.aliasCompFunc(iIdx, "draw-frame")
 	}
 
 	// Emit canon resource.drop for any imported [resource-drop]* functions.

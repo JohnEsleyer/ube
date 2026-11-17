@@ -1195,14 +1195,19 @@ func (tc *Typechecker) inferExpr(expr Expr, env *TypeEnvironment) (UbeType, erro
 				}
 			}
 		}
-		if e.Member == "ptr" {
-			return nil, fmt.Errorf("[%s] '.ptr' is forbidden: Ube is 100%% sandboxed WebAssembly without raw memory pointers", e.At)
-		}
 		tgtT, err := tc.inferExpr(e.Target, env)
 		if err != nil {
 			return nil, err
 		}
 		e.TargetType = tgtT
+		if e.Member == "ptr" {
+			switch tgtT.(type) {
+			case StringType, SliceType, ArrayType, StringBuilderType:
+				return PrimitiveType{Name: "i32"}, nil
+			default:
+				return nil, fmt.Errorf("[%s] '.ptr' is only available on strings and slices", e.At)
+			}
+		}
 		if e.Member == "len" {
 			switch tgtT.(type) {
 			case StringType, SliceType, ArrayType, StringBuilderType:

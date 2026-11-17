@@ -150,13 +150,14 @@ func (d *FnDecl) Loc() SourceLocation { return d.At }
 func (d *FnDecl) declNode()           {}
 
 type ExternFnDecl struct {
-	At      SourceLocation
-	Name    string
-	Package string
-	Module  string
-	IsPub   bool
-	Params  []FieldDecl
-	RetType UbeType
+	At         SourceLocation
+	Name       string
+	ImportName string
+	Package    string
+	Module     string
+	IsPub      bool
+	Params     []FieldDecl
+	RetType    UbeType
 }
 
 func (d *ExternFnDecl) Loc() SourceLocation { return d.At }

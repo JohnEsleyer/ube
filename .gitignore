@@ -110,5 +110,5 @@ codebase.txt
 # Wrangler
 .
 
-# external libraries
+# external libraries (separate git repository; not tracked by the main repo)
 _external

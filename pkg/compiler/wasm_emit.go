@@ -249,9 +249,13 @@ func (e *wasmEmitter) compile(prog *Program) ([]byte, error) {
 			if modName == "" {
 				modName = "env"
 			}
+			importName := ext.ImportName
+			if importName == "" {
+				importName = ext.Name
+			}
 			// Deduplicate against imports already registered by the active
 			// target layers (e.g. wasi_snapshot_preview1 syscalls).
-			if idx, exists := e.ImportIndexOf(modName, ext.Name); exists {
+			if idx, exists := e.ImportIndexOf(modName, importName); exists {
 				e.fnIndices[ext.Name] = idx
 				e.fnReturns[ext.Name] = ext.RetType
 				continue
@@ -268,7 +272,7 @@ func (e *wasmEmitter) compile(prog *Program) ([]byte, error) {
 			extIdx := uint32(len(e.imports))
 			e.imports = append(e.imports, importMeta{
 				module:  modName,
-				name:    ext.Name,
+				name:    importName,
 				typeIdx: tIdx,
 			})
 			e.fnIndices[ext.Name] = extIdx

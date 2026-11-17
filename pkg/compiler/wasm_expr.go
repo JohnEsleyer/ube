@@ -459,6 +459,18 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 		writeUleb128(buf, 0)
 
 	case *MemberExpr:
+		if e.Member == "ptr" {
+			if _, ok := e.TargetType.(ArrayType); ok {
+				return ctx.compileExpr(buf, e.Target)
+			}
+			if err := ctx.compileExpr(buf, e.Target); err != nil {
+				return err
+			}
+			buf.WriteByte(0x28)
+			writeUleb128(buf, 2)
+			writeUleb128(buf, 0)
+			return nil
+		}
 		if e.Member == "len" {
 			if arr, ok := e.TargetType.(ArrayType); ok {
 				buf.WriteByte(0x41)

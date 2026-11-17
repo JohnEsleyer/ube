@@ -362,7 +362,14 @@ func (p *Parser) parseExternDecl() *ExternFnDecl {
 		module = p.advance().Val
 	}
 	p.expect(TokenFn, "Expected 'fn' after extern")
+	importName := ""
+	if p.check(TokenString) {
+		importName = p.advance().Val
+	}
 	name := p.expect(TokenIdent, "Expected extern function name").Val
+	if importName == "" {
+		importName = name
+	}
 	p.expect(TokenLParen, "Expected '(' for parameter list")
 
 	var params []FieldDecl
@@ -383,7 +390,7 @@ func (p *Parser) parseExternDecl() *ExternFnDecl {
 		p.advance()
 		retType = p.parseType()
 	}
-	return &ExternFnDecl{At: loc, Name: name, Module: module, Params: params, RetType: retType}
+	return &ExternFnDecl{At: loc, Name: name, ImportName: importName, Module: module, Params: params, RetType: retType}
 }
 
 func (p *Parser) parseFnDecl() *FnDecl {

@@ -35,6 +35,7 @@ groups:
   tests: signatures
   docs: full
   editors: signatures
+  external: full
 
 dirs:
   # CLI Entrypoints & Commands
@@ -162,3 +163,11 @@ dirs:
     enabled: false
     group: editors
     extensions:
+  
+  _external:
+    enabled: true
+    group: external
+    extensions:
+      - rs
+      - ube
+      - toml
