@@ -112,3 +112,6 @@ codebase.txt
 
 # external libraries (separate git repository; not tracked by the main repo)
 _external
+
+# Groot game engine (legacy; separate git repository, not tracked here)
+/_groot
