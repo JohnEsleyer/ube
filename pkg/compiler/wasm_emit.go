@@ -765,8 +765,8 @@ func (e *wasmEmitter) assembleBinary() ([]byte, error) {
 	var memSec bytes.Buffer
 	writeUleb128(&memSec, 1)
 	memSec.WriteByte(0x01)
-	writeUleb128(&memSec, 2)
 	writeUleb128(&memSec, 256)
+	writeUleb128(&memSec, 1024)
 	writeSection(&out, secMemory, memSec.Bytes())
 
 	heapStart := uint32(4096)

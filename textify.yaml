@@ -36,6 +36,7 @@ groups:
   docs: full
   editors: signatures
   external: full
+  others: full
 
 dirs:
   # CLI Entrypoints & Commands
@@ -164,6 +165,7 @@ dirs:
     group: editors
     extensions:
   
+  # External Libraries 
   _external:
     enabled: true
     group: external
@@ -171,3 +173,14 @@ dirs:
       - rs
       - ube
       - toml
+  
+  # Groot Engine
+  _groot:
+    enabled: true
+    group: others
+    extensions:
+      - gos
+      - rs
+      - mod
+      - ron
+

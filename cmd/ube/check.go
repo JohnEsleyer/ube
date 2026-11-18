@@ -179,11 +179,14 @@ func check(args []string) error {
 }
 
 func printPurity(report purityReport) {
-	fmt.Println("  Sandbox: 100% WebAssembly (Pure Wasm Linear Memory)")
-	if len(report.externs) > 0 {
-		fmt.Printf("  Host Imports: %s\n", strings.Join(report.externs, ", "))
+	if len(report.externs) == 0 {
+		fmt.Fprintf(os.Stderr, "  %s  Capabilities: Pure Computation (Zero Host/Foreign Imports)\n", paint("✓", colorGreen))
+		return
 	}
-	fmt.Println("  Security: Fully Sandboxed — No raw pointers, no unsafe blocks")
+	fmt.Fprintf(os.Stderr, "  %s  Capabilities: Explicit Host Imports (%d declared capability)\n", paint("•", colorPurple), len(report.externs))
+	for _, ext := range report.externs {
+		fmt.Fprintf(os.Stderr, "     - %s\n", ext)
+	}
 }
 
 func policyName(strict bool) string {
