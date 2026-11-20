@@ -397,21 +397,31 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 		}
 
 	case *IndexExpr:
+		targetLocal := ctx.allocLocal(valTypeI32)
 		if err := ctx.compileExpr(buf, e.Target); err != nil {
 			return err
 		}
+		emitRawSetLocal(buf, targetLocal)
+
+		idxLocal := ctx.allocLocal(valTypeI32)
+		if err := ctx.compileExpr(buf, e.Index); err != nil {
+			return err
+		}
+		emitRawSetLocal(buf, idxLocal)
+
 		if st, isSlice := e.TargetType.(SliceType); isSlice {
-			// Deref the header pointer to get the data ptr.
-			buf.WriteByte(0x28)
-			writeUleb128(buf, 2)
-			writeUleb128(buf, 0)
+			lenLocal := ctx.allocLocal(valTypeI32)
+			emitRawGetLocal(buf, targetLocal)
+			emitI32Load(buf, 4, 2)
+			emitRawSetLocal(buf, lenLocal)
+			ctx.emitBoundsCheck(buf, idxLocal, lenLocal)
+
 			width, loadOp, _, align := sliceElemInfo(st.Elem)
-			if err := ctx.compileExpr(buf, e.Index); err != nil {
-				return err
-			}
+			emitRawGetLocal(buf, targetLocal)
+			emitI32Load(buf, 0, 2)
+			emitRawGetLocal(buf, idxLocal)
 			if width != 1 {
-				buf.WriteByte(0x41)
-				writeSleb128(buf, width)
+				emitRawConstI32(buf, width)
 				buf.WriteByte(0x6c) // i32.mul
 			}
 			buf.WriteByte(0x6a) // i32.add
@@ -420,25 +430,27 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 			writeUleb128(buf, 0)
 			return nil
 		} else if _, isStr := e.TargetType.(StringType); isStr {
-			buf.WriteByte(0x28)
-			writeUleb128(buf, 2)
-			writeUleb128(buf, 0)
-			if err := ctx.compileExpr(buf, e.Index); err != nil {
-				return err
-			}
+			lenLocal := ctx.allocLocal(valTypeI32)
+			emitRawGetLocal(buf, targetLocal)
+			emitI32Load(buf, 4, 2)
+			emitRawSetLocal(buf, lenLocal)
+			ctx.emitBoundsCheck(buf, idxLocal, lenLocal)
+
+			emitRawGetLocal(buf, targetLocal)
+			emitI32Load(buf, 0, 2)
+			emitRawGetLocal(buf, idxLocal)
 			buf.WriteByte(0x6a)
 			buf.WriteByte(0x2d)
 			writeUleb128(buf, 0)
 			writeUleb128(buf, 0)
 			return nil
 		} else if at, isArr := e.TargetType.(ArrayType); isArr {
+			ctx.emitConstantBoundsCheck(buf, idxLocal, int32(at.Size))
 			width, loadOp, _, align := sliceElemInfo(at.Elem)
-			if err := ctx.compileExpr(buf, e.Index); err != nil {
-				return err
-			}
+			emitRawGetLocal(buf, targetLocal)
+			emitRawGetLocal(buf, idxLocal)
 			if width != 1 {
-				buf.WriteByte(0x41)
-				writeSleb128(buf, width)
+				emitRawConstI32(buf, width)
 				buf.WriteByte(0x6c) // i32.mul
 			}
 			buf.WriteByte(0x6a) // i32.add
@@ -447,9 +459,8 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 			writeUleb128(buf, 0)
 			return nil
 		}
-		if err := ctx.compileExpr(buf, e.Index); err != nil {
-			return err
-		}
+		emitRawGetLocal(buf, targetLocal)
+		emitRawGetLocal(buf, idxLocal)
 		buf.WriteByte(0x41)
 		writeSleb128(buf, 4)
 		buf.WriteByte(0x6c)
@@ -664,7 +675,6 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 		writeUleb128(buf, hdrLocal)
 
 	case *ArrayInitExpr:
-		elemCount := len(e.Elements)
 		elemSize := 4
 		storeOp := byte(0x36)
 		storeAlign := uint32(2)
@@ -675,9 +685,26 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 			}
 			_, storeOp, storeAlign = fieldLoadStoreInfo(e.Elem)
 		}
-		totalSize := elemCount * elemSize
+		arrayCount := e.Size
+		if arrayCount < len(e.Elements) {
+			arrayCount = len(e.Elements)
+		}
+		if arrayCount < 0 {
+			arrayCount = 0
+		}
+		totalSize := int32(arrayCount * elemSize)
 		baseLocal := ctx.allocLocal(valTypeI32)
-		ctx.emitAlloc(buf, int32(totalSize), baseLocal)
+		ctx.emitAlloc(buf, totalSize, baseLocal)
+		if totalSize > 0 {
+			// Zero-fill the whole declared array before storing any explicit
+			// initializers, so omitted tail elements are deterministic.
+			emitRawGetLocal(buf, baseLocal)
+			emitRawConstI32(buf, 0)
+			emitRawConstI32(buf, totalSize)
+			buf.WriteByte(0xfc)
+			writeUleb128(buf, 0x0b) // memory.fill
+			writeUleb128(buf, 0x00)
+		}
 
 		for i, el := range e.Elements {
 			buf.WriteByte(0x20)
@@ -881,9 +908,156 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 		writeUleb128(buf, tupBase)
 
 	case *PromoteExpr:
+		valLocal := ctx.allocLocal(valTypeI32)
 		if err := ctx.compileExpr(buf, e.Value); err != nil {
 			return err
 		}
+		emitRawSetLocal(buf, valLocal)
+
+		switch t := e.Type.(type) {
+		case SliceType:
+			width, _, _, _ := sliceElemInfo(t.Elem)
+			if width <= 0 {
+				width = 4
+			}
+			newHdr := ctx.allocLocal(valTypeI32)
+			newBuf := ctx.allocLocal(valTypeI32)
+			capBytes := ctx.allocLocal(valTypeI32)
+			lenBytes := ctx.allocLocal(valTypeI32)
+
+			emitRawGetLocal(buf, valLocal)
+			emitI32Load(buf, 8, 2)
+			emitRawConstI32(buf, width)
+			buf.WriteByte(0x6c)
+			emitRawSetLocal(buf, capBytes)
+
+			ctx.emitAllocHeapDyn(buf, capBytes, newBuf)
+
+			emitRawGetLocal(buf, valLocal)
+			emitI32Load(buf, 4, 2)
+			emitRawConstI32(buf, width)
+			buf.WriteByte(0x6c)
+			emitRawSetLocal(buf, lenBytes)
+
+			emitRawGetLocal(buf, newBuf)
+			emitRawGetLocal(buf, valLocal)
+			emitI32Load(buf, 0, 2)
+			emitRawGetLocal(buf, lenBytes)
+			ctx.emitMemoryCopy(buf)
+
+			ctx.emitAllocHeap(buf, 12, newHdr)
+			emitRawGetLocal(buf, newHdr)
+			emitRawGetLocal(buf, newBuf)
+			emitI32Store(buf, 0, 2)
+			emitRawGetLocal(buf, newHdr)
+			emitRawGetLocal(buf, valLocal)
+			emitI32Load(buf, 4, 2)
+			emitI32Store(buf, 4, 2)
+			emitRawGetLocal(buf, newHdr)
+			emitRawGetLocal(buf, valLocal)
+			emitI32Load(buf, 8, 2)
+			emitI32Store(buf, 8, 2)
+			emitRawGetLocal(buf, newHdr)
+
+		case StringType:
+			newHdr := ctx.allocLocal(valTypeI32)
+			newBuf := ctx.allocLocal(valTypeI32)
+			lenLocal := ctx.allocLocal(valTypeI32)
+
+			emitRawGetLocal(buf, valLocal)
+			emitI32Load(buf, 4, 2)
+			emitRawSetLocal(buf, lenLocal)
+
+			ctx.emitAllocHeapDyn(buf, lenLocal, newBuf)
+			emitRawGetLocal(buf, newBuf)
+			emitRawGetLocal(buf, valLocal)
+			emitI32Load(buf, 0, 2)
+			emitRawGetLocal(buf, lenLocal)
+			ctx.emitMemoryCopy(buf)
+
+			ctx.emitAllocHeap(buf, 8, newHdr)
+			emitRawGetLocal(buf, newHdr)
+			emitRawGetLocal(buf, newBuf)
+			emitI32Store(buf, 0, 2)
+			emitRawGetLocal(buf, newHdr)
+			emitRawGetLocal(buf, lenLocal)
+			emitI32Store(buf, 4, 2)
+			emitRawGetLocal(buf, newHdr)
+
+		case CustomType:
+			if meta, ok := ctx.emitter.structs[t.Name]; ok {
+				copySize := int32(meta.totalSize)
+				newPtr := ctx.allocLocal(valTypeI32)
+				ctx.emitAllocHeap(buf, copySize, newPtr)
+				emitRawGetLocal(buf, newPtr)
+				emitRawGetLocal(buf, valLocal)
+				emitRawConstI32(buf, copySize)
+				ctx.emitMemoryCopy(buf)
+				emitRawGetLocal(buf, newPtr)
+			} else {
+				emitRawGetLocal(buf, valLocal)
+			}
+
+		case ArrayType:
+			copySize := int32(t.ByteSize())
+			newPtr := ctx.allocLocal(valTypeI32)
+			ctx.emitAllocHeap(buf, copySize, newPtr)
+			emitRawGetLocal(buf, newPtr)
+			emitRawGetLocal(buf, valLocal)
+			emitRawConstI32(buf, copySize)
+			ctx.emitMemoryCopy(buf)
+			emitRawGetLocal(buf, newPtr)
+
+		case StringBuilderType:
+			oldHdrLocal := ctx.allocLocal(valTypeI32)
+			emitRawGetLocal(buf, valLocal)
+			emitRawSetLocal(buf, oldHdrLocal)
+
+			newHdrLocal := ctx.allocLocal(valTypeI32)
+			ctx.emitAllocHeap(buf, 12, newHdrLocal)
+
+			curPtrLocal := ctx.allocLocal(valTypeI32)
+			curLenLocal := ctx.allocLocal(valTypeI32)
+			curCapLocal := ctx.allocLocal(valTypeI32)
+
+			emitRawGetLocal(buf, oldHdrLocal)
+			emitI32Load(buf, 0, 2)
+			emitRawSetLocal(buf, curPtrLocal)
+
+			emitRawGetLocal(buf, oldHdrLocal)
+			emitI32Load(buf, 4, 2)
+			emitRawSetLocal(buf, curLenLocal)
+
+			emitRawGetLocal(buf, oldHdrLocal)
+			emitI32Load(buf, 8, 2)
+			emitRawSetLocal(buf, curCapLocal)
+
+			newBufLocal := ctx.allocLocal(valTypeI32)
+			ctx.emitAllocHeapDyn(buf, curCapLocal, newBufLocal)
+
+			emitRawGetLocal(buf, newBufLocal)
+			emitRawGetLocal(buf, curPtrLocal)
+			emitRawGetLocal(buf, curLenLocal)
+			ctx.emitMemoryCopy(buf)
+
+			emitRawGetLocal(buf, newHdrLocal)
+			emitRawGetLocal(buf, newBufLocal)
+			emitI32Store(buf, 0, 2)
+
+			emitRawGetLocal(buf, newHdrLocal)
+			emitRawGetLocal(buf, curLenLocal)
+			emitI32Store(buf, 4, 2)
+
+			emitRawGetLocal(buf, newHdrLocal)
+			emitRawGetLocal(buf, curCapLocal)
+			emitI32Store(buf, 8, 2)
+
+			emitRawGetLocal(buf, newHdrLocal)
+
+		default:
+			emitRawGetLocal(buf, valLocal)
+		}
+
 		if ctx.emitter.memTrace {
 			sizeEst := int32(16)
 			if e.Type != nil {
@@ -902,6 +1076,7 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 		writeUleb128(buf, 0)
 		buf.WriteByte(0x21)
 		writeUleb128(buf, savedLocal)
+		ctx.arenaUnwindLocals = append(ctx.arenaUnwindLocals, savedLocal)
 
 		ctx.pushDeferScope()
 		terminated := false
@@ -945,6 +1120,9 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 		writeUleb128(buf, savedLocal)
 		buf.WriteByte(0x24)
 		writeUleb128(buf, 0)
+		if len(ctx.arenaUnwindLocals) > 0 {
+			ctx.arenaUnwindLocals = ctx.arenaUnwindLocals[:len(ctx.arenaUnwindLocals)-1]
+		}
 
 		if hasResult {
 			buf.WriteByte(0x20)
@@ -1555,6 +1733,75 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 					writeUleb128(buf, 4)
 					return nil
 
+				case "clear":
+					slLocal := ctx.allocLocal(valTypeI32)
+					if err := ctx.compileExpr(buf, mem.Target); err != nil {
+						return err
+					}
+					emitRawSetLocal(buf, slLocal)
+					emitRawGetLocal(buf, slLocal)
+					emitRawConstI32(buf, 0)
+					emitI32Store(buf, 4, 2) // header.len = 0, keep ptr/cap
+					return nil
+
+				case "reserve":
+					if len(e.Args) != 1 {
+						return nil
+					}
+					width := int32(4)
+					if st, isSlice := mem.TargetType.(SliceType); isSlice {
+						width, _, _, _ = sliceElemInfo(st.Elem)
+					}
+					if width <= 0 {
+						width = 4
+					}
+
+					slLocal := ctx.allocLocal(valTypeI32)
+					if err := ctx.compileExpr(buf, mem.Target); err != nil {
+						return err
+					}
+					emitRawSetLocal(buf, slLocal)
+
+					reqCap := ctx.allocLocal(valTypeI32)
+					if err := ctx.compileExpr(buf, e.Args[0]); err != nil {
+						return err
+					}
+					emitRawSetLocal(buf, reqCap)
+
+					emitRawGetLocal(buf, reqCap)
+					emitRawGetLocal(buf, slLocal)
+					emitI32Load(buf, 8, 2)
+					buf.WriteByte(0x4b) // i32.gt_u
+					buf.WriteByte(0x04)
+					buf.WriteByte(valTypeVoid)
+
+					newSize := ctx.allocLocal(valTypeI32)
+					newBuf := ctx.allocLocal(valTypeI32)
+					emitRawGetLocal(buf, reqCap)
+					emitRawConstI32(buf, width)
+					buf.WriteByte(0x6c)
+					emitRawSetLocal(buf, newSize)
+					ctx.emitAllocDyn(buf, newSize, newBuf)
+
+					emitRawGetLocal(buf, newBuf)
+					emitRawGetLocal(buf, slLocal)
+					emitI32Load(buf, 0, 2)
+					emitRawGetLocal(buf, slLocal)
+					emitI32Load(buf, 4, 2)
+					emitRawConstI32(buf, width)
+					buf.WriteByte(0x6c)
+					ctx.emitMemoryCopy(buf)
+
+					emitRawGetLocal(buf, slLocal)
+					emitRawGetLocal(buf, newBuf)
+					emitI32Store(buf, 0, 2)
+					emitRawGetLocal(buf, slLocal)
+					emitRawGetLocal(buf, reqCap)
+					emitI32Store(buf, 8, 2)
+
+					buf.WriteByte(0x0b)
+					return nil
+
 				case "pop":
 					width := int32(4)
 					loadOp := byte(0x28)
@@ -1657,125 +1904,428 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 				}
 			}
 
-			if _, isPool := mem.TargetType.(PoolType); isPool {
+			if pt, isPool := mem.TargetType.(PoolType); isPool {
+				elemType := pt.Elem
+				payloadSize, aggregate := ctx.payloadLayout(elemType)
+				payloadStride := alignUpInt(int(payloadSize), 8)
+				slotStride := int32(16 + payloadStride)
 				switch mem.Member {
 				case "new":
-					poolHdr := ctx.allocLocal(valTypeI32)
-					ctx.emitAlloc(buf, 16, poolHdr)
-
 					capLocal := ctx.allocLocal(valTypeI32)
 					if err := ctx.compileExpr(buf, e.Args[0]); err != nil {
 						return err
 					}
-					buf.WriteByte(0x21)
-					writeUleb128(buf, capLocal)
+					emitRawSetLocal(buf, capLocal)
+
+					totalBytes := ctx.allocLocal(valTypeI32)
+					emitRawGetLocal(buf, capLocal)
+					emitRawConstI32(buf, slotStride)
+					buf.WriteByte(0x6c)
+					emitRawSetLocal(buf, totalBytes)
 
 					slotsLocal := ctx.allocLocal(valTypeI32)
-					ctx.emitAlloc(buf, 1024, slotsLocal)
+					ctx.emitAllocHeapDyn(buf, totalBytes, slotsLocal)
+					// Zero the slot table so occupied/gen/next_free start clean.
+					emitRawGetLocal(buf, slotsLocal)
+					emitRawConstI32(buf, 0)
+					emitRawGetLocal(buf, totalBytes)
+					buf.WriteByte(0xfc)
+					writeUleb128(buf, 0x0b)
+					writeUleb128(buf, 0x00)
 
-					buf.WriteByte(0x20)
-					writeUleb128(buf, poolHdr)
-					buf.WriteByte(0x20)
-					writeUleb128(buf, capLocal)
-					buf.WriteByte(0x36)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 0)
-
-					buf.WriteByte(0x20)
-					writeUleb128(buf, poolHdr)
-					buf.WriteByte(0x20)
-					writeUleb128(buf, slotsLocal)
-					buf.WriteByte(0x36)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 4)
-
-					buf.WriteByte(0x20)
-					writeUleb128(buf, poolHdr)
+					poolHdr := ctx.allocLocal(valTypeI32)
+					ctx.emitAllocHeap(buf, 24, poolHdr)
+					emitRawGetLocal(buf, poolHdr)
+					emitRawGetLocal(buf, capLocal)
+					emitI32Store(buf, 0, 2) // capacity
+					emitRawGetLocal(buf, poolHdr)
+					emitRawConstI32(buf, slotStride)
+					emitI32Store(buf, 4, 2) // slot stride
+					emitRawGetLocal(buf, poolHdr)
+					emitRawGetLocal(buf, slotsLocal)
+					emitI32Store(buf, 8, 2) // slots pointer
+					emitRawGetLocal(buf, poolHdr)
+					emitRawConstI32(buf, -1)
+					emitI32Store(buf, 12, 2) // free head
+					emitRawGetLocal(buf, poolHdr)
+					emitRawConstI32(buf, 0)
+					emitI32Store(buf, 16, 2) // live count
+					emitRawGetLocal(buf, poolHdr)
+					emitRawConstI32(buf, 0)
+					emitI32Store(buf, 20, 2) // next unallocated
+					emitRawGetLocal(buf, poolHdr)
 					return nil
 
 				case "spawn":
-					handleHdr := ctx.allocLocal(valTypeI32)
-					ctx.emitAlloc(buf, 8, handleHdr)
+					poolHdr := ctx.allocLocal(valTypeI32)
+					if err := ctx.compileExpr(buf, mem.Target); err != nil {
+						return err
+					}
+					emitRawSetLocal(buf, poolHdr)
 
-					buf.WriteByte(0x20)
-					writeUleb128(buf, handleHdr)
-					buf.WriteByte(0x41)
-					writeSleb128(buf, 1)
-					buf.WriteByte(0x36)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 0)
+					var valLocal uint32
+					if aggregate {
+						valLocal = ctx.allocLocal(valTypeI32)
+						if err := ctx.compileExpr(buf, e.Args[0]); err != nil {
+							return err
+						}
+						emitRawSetLocal(buf, valLocal)
+					} else {
+						valLocal = ctx.allocLocal(wasmTypeOrDefault(elemType))
+						if err := ctx.compileExpr(buf, e.Args[0]); err != nil {
+							return err
+						}
+						emitRawSetLocal(buf, valLocal)
+					}
 
-					buf.WriteByte(0x20)
-					writeUleb128(buf, handleHdr)
-					buf.WriteByte(0x41)
-					writeSleb128(buf, 1)
-					buf.WriteByte(0x36)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 4)
+					slotIdx := ctx.allocLocal(valTypeI32)
+					genLocal := ctx.allocLocal(valTypeI32)
+					slotAddr := ctx.allocLocal(valTypeI32)
 
-					buf.WriteByte(0x20)
-					writeUleb128(buf, handleHdr)
+					// Reuse a freed slot, or allocate a fresh one.
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 12, 2)
+					emitRawConstI32(buf, -1)
+					buf.WriteByte(0x47) // i32.ne
+					buf.WriteByte(0x04)
+					buf.WriteByte(valTypeVoid)
+
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 12, 2)
+					emitRawSetLocal(buf, slotIdx)
+
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 8, 2)
+					emitRawGetLocal(buf, slotIdx)
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 4, 2)
+					buf.WriteByte(0x6c)
+					buf.WriteByte(0x6a)
+					emitRawSetLocal(buf, slotAddr)
+
+					// free_head = slot.next_free
+					emitRawGetLocal(buf, poolHdr)
+					emitRawGetLocal(buf, slotAddr)
+					emitI32Load(buf, 8, 2)
+					emitI32Store(buf, 12, 2)
+
+					emitRawGetLocal(buf, slotAddr)
+					emitI32Load(buf, 0, 2)
+					emitRawSetLocal(buf, genLocal)
+
+					buf.WriteByte(0x05) // else: fresh slot
+
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 20, 2)
+					emitRawSetLocal(buf, slotIdx)
+
+					// Trap rather than write past the slot table.
+					emitRawGetLocal(buf, slotIdx)
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 0, 2)
+					buf.WriteByte(0x4f) // i32.ge_u
+					buf.WriteByte(0x04)
+					buf.WriteByte(valTypeVoid)
+					buf.WriteByte(0x00)
+					buf.WriteByte(0x0b)
+
+					emitRawGetLocal(buf, poolHdr)
+					emitRawGetLocal(buf, slotIdx)
+					emitRawConstI32(buf, 1)
+					buf.WriteByte(0x6a)
+					emitI32Store(buf, 20, 2)
+
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 8, 2)
+					emitRawGetLocal(buf, slotIdx)
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 4, 2)
+					buf.WriteByte(0x6c)
+					buf.WriteByte(0x6a)
+					emitRawSetLocal(buf, slotAddr)
+
+					emitRawConstI32(buf, 1)
+					emitRawSetLocal(buf, genLocal)
+					emitRawGetLocal(buf, slotAddr)
+					emitRawGetLocal(buf, genLocal)
+					emitI32Store(buf, 0, 2)
+
+					buf.WriteByte(0x0b) // end free/fresh
+
+					emitRawGetLocal(buf, slotAddr)
+					emitRawConstI32(buf, 1)
+					emitI32Store(buf, 4, 2) // occupied = 1
+
+					if aggregate {
+						emitRawGetLocal(buf, slotAddr)
+						emitRawConstI32(buf, 16)
+						buf.WriteByte(0x6a)
+						emitRawGetLocal(buf, valLocal)
+						emitRawConstI32(buf, payloadSize)
+						ctx.emitMemoryCopy(buf)
+					} else {
+						emitRawGetLocal(buf, slotAddr)
+						emitRawConstI32(buf, 16)
+						buf.WriteByte(0x6a)
+						emitRawGetLocal(buf, valLocal)
+						_, storeOp, align := fieldLoadStoreInfo(elemType)
+						buf.WriteByte(storeOp)
+						writeUleb128(buf, align)
+						writeUleb128(buf, 0)
+					}
+
+					emitRawGetLocal(buf, poolHdr)
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 16, 2)
+					emitRawConstI32(buf, 1)
+					buf.WriteByte(0x6a)
+					emitI32Store(buf, 16, 2)
+
+					handlePtr := ctx.allocLocal(valTypeI32)
+					ctx.emitAllocHeap(buf, 8, handlePtr)
+					emitRawGetLocal(buf, handlePtr)
+					emitRawGetLocal(buf, slotIdx)
+					emitI32Store(buf, 0, 2)
+					emitRawGetLocal(buf, handlePtr)
+					emitRawGetLocal(buf, genLocal)
+					emitI32Store(buf, 4, 2)
+					emitRawGetLocal(buf, handlePtr)
 					return nil
 
 				case "get":
+					poolHdr := ctx.allocLocal(valTypeI32)
+					if err := ctx.compileExpr(buf, mem.Target); err != nil {
+						return err
+					}
+					emitRawSetLocal(buf, poolHdr)
+
+					hPtr := ctx.allocLocal(valTypeI32)
+					if err := ctx.compileExpr(buf, e.Args[0]); err != nil {
+						return err
+					}
+					emitRawSetLocal(buf, hPtr)
+
+					hIdx := ctx.allocLocal(valTypeI32)
+					hGen := ctx.allocLocal(valTypeI32)
+					emitRawGetLocal(buf, hPtr)
+					emitI32Load(buf, 0, 2)
+					emitRawSetLocal(buf, hIdx)
+					emitRawGetLocal(buf, hPtr)
+					emitI32Load(buf, 4, 2)
+					emitRawSetLocal(buf, hGen)
+
+					slotAddr := ctx.allocLocal(valTypeI32)
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 8, 2)
+					emitRawGetLocal(buf, hIdx)
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 4, 2)
+					buf.WriteByte(0x6c)
+					buf.WriteByte(0x6a)
+					emitRawSetLocal(buf, slotAddr)
+
+					optSize := int32(8)
+					if !aggregate && payloadSize > 4 {
+						optSize = 16
+					}
 					optHdr := ctx.allocLocal(valTypeI32)
-					ctx.emitAlloc(buf, 8, optHdr)
+					ctx.emitAlloc(buf, optSize, optHdr)
 
-					buf.WriteByte(0x20)
-					writeUleb128(buf, optHdr)
-					buf.WriteByte(0x41)
-					writeSleb128(buf, 1)
-					buf.WriteByte(0x36)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 0)
+					emitRawGetLocal(buf, hIdx)
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 0, 2)
+					buf.WriteByte(0x49) // hIdx < capacity (unsigned)
+					emitRawGetLocal(buf, slotAddr)
+					emitI32Load(buf, 4, 2)
+					emitRawConstI32(buf, 1)
+					buf.WriteByte(0x46)
+					buf.WriteByte(0x71) // occupied
+					emitRawGetLocal(buf, slotAddr)
+					emitI32Load(buf, 0, 2)
+					emitRawGetLocal(buf, hGen)
+					buf.WriteByte(0x46)
+					buf.WriteByte(0x71) // generation
+					buf.WriteByte(0x04)
+					buf.WriteByte(valTypeVoid)
 
-					buf.WriteByte(0x20)
-					writeUleb128(buf, optHdr)
-					buf.WriteByte(0x41)
-					writeSleb128(buf, 100)
-					buf.WriteByte(0x36)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 4)
+					emitRawGetLocal(buf, optHdr)
+					emitRawConstI32(buf, 1)
+					emitI32Store(buf, 0, 2)
 
-					buf.WriteByte(0x20)
-					writeUleb128(buf, optHdr)
+					if aggregate {
+						newVal := ctx.allocLocal(valTypeI32)
+						ctx.emitAlloc(buf, payloadSize, newVal)
+						emitRawGetLocal(buf, newVal)
+						emitRawGetLocal(buf, slotAddr)
+						emitRawConstI32(buf, 16)
+						buf.WriteByte(0x6a)
+						emitRawConstI32(buf, payloadSize)
+						ctx.emitMemoryCopy(buf)
+						emitRawGetLocal(buf, optHdr)
+						emitRawGetLocal(buf, newVal)
+						emitI32Store(buf, 4, 2)
+					} else {
+						emitRawGetLocal(buf, optHdr)
+						emitRawGetLocal(buf, slotAddr)
+						emitRawConstI32(buf, 16)
+						buf.WriteByte(0x6a)
+						loadOp, storeOp, align := fieldLoadStoreInfo(elemType)
+						buf.WriteByte(loadOp)
+						writeUleb128(buf, align)
+						writeUleb128(buf, 0)
+						buf.WriteByte(storeOp)
+						writeUleb128(buf, align)
+						writeUleb128(buf, 4)
+					}
+
+					buf.WriteByte(0x05)
+					emitRawGetLocal(buf, optHdr)
+					emitRawConstI32(buf, 0)
+					emitI32Store(buf, 0, 2)
+					buf.WriteByte(0x0b)
+
+					emitRawGetLocal(buf, optHdr)
 					return nil
 
 				case "despawn":
-					buf.WriteByte(0x41)
-					writeSleb128(buf, 1)
+					poolHdr := ctx.allocLocal(valTypeI32)
+					if err := ctx.compileExpr(buf, mem.Target); err != nil {
+						return err
+					}
+					emitRawSetLocal(buf, poolHdr)
+
+					hPtr := ctx.allocLocal(valTypeI32)
+					if err := ctx.compileExpr(buf, e.Args[0]); err != nil {
+						return err
+					}
+					emitRawSetLocal(buf, hPtr)
+
+					hIdx := ctx.allocLocal(valTypeI32)
+					hGen := ctx.allocLocal(valTypeI32)
+					emitRawGetLocal(buf, hPtr)
+					emitI32Load(buf, 0, 2)
+					emitRawSetLocal(buf, hIdx)
+					emitRawGetLocal(buf, hPtr)
+					emitI32Load(buf, 4, 2)
+					emitRawSetLocal(buf, hGen)
+
+					slotAddr := ctx.allocLocal(valTypeI32)
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 8, 2)
+					emitRawGetLocal(buf, hIdx)
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 4, 2)
+					buf.WriteByte(0x6c)
+					buf.WriteByte(0x6a)
+					emitRawSetLocal(buf, slotAddr)
+
+					emitRawGetLocal(buf, hIdx)
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 0, 2)
+					buf.WriteByte(0x49)
+					emitRawGetLocal(buf, slotAddr)
+					emitI32Load(buf, 4, 2)
+					emitRawConstI32(buf, 1)
+					buf.WriteByte(0x46)
+					buf.WriteByte(0x71)
+					emitRawGetLocal(buf, slotAddr)
+					emitI32Load(buf, 0, 2)
+					emitRawGetLocal(buf, hGen)
+					buf.WriteByte(0x46)
+					buf.WriteByte(0x71)
+					buf.WriteByte(0x04)
+					buf.WriteByte(valTypeI32)
+
+					emitRawGetLocal(buf, slotAddr)
+					emitRawConstI32(buf, 0)
+					emitI32Store(buf, 4, 2) // occupied = 0
+
+					emitRawGetLocal(buf, slotAddr)
+					emitRawGetLocal(buf, slotAddr)
+					emitI32Load(buf, 0, 2)
+					emitRawConstI32(buf, 1)
+					buf.WriteByte(0x6a)
+					emitI32Store(buf, 0, 2) // generation++
+
+					emitRawGetLocal(buf, slotAddr)
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 12, 2)
+					emitI32Store(buf, 8, 2) // slot.next_free = free_head
+
+					emitRawGetLocal(buf, poolHdr)
+					emitRawGetLocal(buf, hIdx)
+					emitI32Store(buf, 12, 2) // free_head = hIdx
+
+					emitRawGetLocal(buf, poolHdr)
+					emitRawGetLocal(buf, poolHdr)
+					emitI32Load(buf, 16, 2)
+					emitRawConstI32(buf, 1)
+					buf.WriteByte(0x6b)
+					emitI32Store(buf, 16, 2) // live_count--
+
+					emitRawConstI32(buf, 1)
+					buf.WriteByte(0x05)
+					emitRawConstI32(buf, 0)
+					buf.WriteByte(0x0b)
 					return nil
 				}
 			}
 
-			if _, isChan := mem.TargetType.(ChanType); isChan {
+			if ct, isChan := mem.TargetType.(ChanType); isChan {
+				elemType := ct.Elem
+				payloadSize, aggregate := ctx.payloadLayout(elemType)
 				switch mem.Member {
 				case "new":
-					chanHdr := ctx.allocLocal(valTypeI32)
-					ctx.emitAlloc(buf, 24, chanHdr)
-
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanHdr)
+					capLocal := ctx.allocLocal(valTypeI32)
 					if err := ctx.compileExpr(buf, e.Args[0]); err != nil {
 						return err
 					}
-					buf.WriteByte(0x36)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 0)
+					emitRawSetLocal(buf, capLocal)
+					// A zero-capacity ring would divide by zero in rem_u.
+					emitRawGetLocal(buf, capLocal)
+					buf.WriteByte(0x45) // i32.eqz
+					buf.WriteByte(0x04)
+					buf.WriteByte(valTypeVoid)
+					emitRawConstI32(buf, 1)
+					emitRawSetLocal(buf, capLocal)
+					buf.WriteByte(0x0b)
 
-					bufBuf := ctx.allocLocal(valTypeI32)
-					ctx.emitAlloc(buf, 128, bufBuf)
+					bufSize := ctx.allocLocal(valTypeI32)
+					emitRawGetLocal(buf, capLocal)
+					emitRawConstI32(buf, payloadSize)
+					buf.WriteByte(0x6c)
+					emitRawSetLocal(buf, bufSize)
 
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanHdr)
-					buf.WriteByte(0x20)
-					writeUleb128(buf, bufBuf)
-					buf.WriteByte(0x36)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 20)
+					dataPtr := ctx.allocLocal(valTypeI32)
+					ctx.emitAllocHeapDyn(buf, bufSize, dataPtr)
+					emitRawGetLocal(buf, dataPtr)
+					emitRawConstI32(buf, 0)
+					emitRawGetLocal(buf, bufSize)
+					buf.WriteByte(0xfc)
+					writeUleb128(buf, 0x0b)
+					writeUleb128(buf, 0x00)
 
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanHdr)
+					chanHdr := ctx.allocLocal(valTypeI32)
+					ctx.emitAllocHeap(buf, 24, chanHdr)
+					emitRawGetLocal(buf, chanHdr)
+					emitRawGetLocal(buf, capLocal)
+					emitI32Store(buf, 0, 2) // capacity
+					emitRawGetLocal(buf, chanHdr)
+					emitRawConstI32(buf, payloadSize)
+					emitI32Store(buf, 4, 2) // elem size
+					emitRawGetLocal(buf, chanHdr)
+					emitRawConstI32(buf, 0)
+					emitI32Store(buf, 8, 2) // head
+					emitRawGetLocal(buf, chanHdr)
+					emitRawConstI32(buf, 0)
+					emitI32Store(buf, 12, 2) // count
+					emitRawGetLocal(buf, chanHdr)
+					emitRawConstI32(buf, 0)
+					emitI32Store(buf, 16, 2) // closed
+					emitRawGetLocal(buf, chanHdr)
+					emitRawGetLocal(buf, dataPtr)
+					emitI32Store(buf, 20, 2) // data pointer
+					emitRawGetLocal(buf, chanHdr)
 					return nil
 
 				case "send":
@@ -1783,67 +2333,78 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 					if err := ctx.compileExpr(buf, mem.Target); err != nil {
 						return err
 					}
-					buf.WriteByte(0x21)
-					writeUleb128(buf, chanLocal)
+					emitRawSetLocal(buf, chanLocal)
 
-					// head = chan.head
-					// cap = chan.capacity
-					// write_idx = (chan.head + chan.count) % chan.capacity
-					// slot_offset = chan.buffer_ptr + write_idx * 4
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-					buf.WriteByte(0x28)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 20) // chan.buffer_ptr
-
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-					buf.WriteByte(0x28)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 8) // chan.head
-
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-					buf.WriteByte(0x28)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 12) // chan.count
-
-					buf.WriteByte(0x6a) // head + count
-
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-					buf.WriteByte(0x28)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 0) // chan.capacity
-
-					buf.WriteByte(0x70) // i32.rem_u => write_idx
-
-					buf.WriteByte(0x41) // 4
-					writeSleb128(buf, 4)
-					buf.WriteByte(0x6c) // write_idx * 4
-					buf.WriteByte(0x6a) // buffer_ptr + offset
-
-					if err := ctx.compileExpr(buf, e.Args[0]); err != nil {
-						return err
+					var valLocal uint32
+					if aggregate {
+						valLocal = ctx.allocLocal(valTypeI32)
+						if err := ctx.compileExpr(buf, e.Args[0]); err != nil {
+							return err
+						}
+						emitRawSetLocal(buf, valLocal)
+					} else {
+						valLocal = ctx.allocLocal(wasmTypeOrDefault(elemType))
+						if err := ctx.compileExpr(buf, e.Args[0]); err != nil {
+							return err
+						}
+						emitRawSetLocal(buf, valLocal)
 					}
-					buf.WriteByte(0x36)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 0) // store val in slot
 
-					// chan.count++
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-					buf.WriteByte(0x28)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 12)
-					buf.WriteByte(0x41)
-					writeSleb128(buf, 1)
+					// Sending on a closed channel traps.
+					emitRawGetLocal(buf, chanLocal)
+					emitI32Load(buf, 16, 2)
+					buf.WriteByte(0x04)
+					buf.WriteByte(valTypeVoid)
+					buf.WriteByte(0x00)
+					buf.WriteByte(0x0b)
+
+					// A full channel traps instead of overwriting unread data.
+					emitRawGetLocal(buf, chanLocal)
+					emitI32Load(buf, 12, 2)
+					emitRawGetLocal(buf, chanLocal)
+					emitI32Load(buf, 0, 2)
+					buf.WriteByte(0x4f) // count >= capacity
+					buf.WriteByte(0x04)
+					buf.WriteByte(valTypeVoid)
+					buf.WriteByte(0x00)
+					buf.WriteByte(0x0b)
+
+					slotAddr := ctx.allocLocal(valTypeI32)
+					emitRawGetLocal(buf, chanLocal)
+					emitI32Load(buf, 20, 2)
+					emitRawGetLocal(buf, chanLocal)
+					emitI32Load(buf, 8, 2)
+					emitRawGetLocal(buf, chanLocal)
+					emitI32Load(buf, 12, 2)
+					buf.WriteByte(0x6a) // head + count
+					emitRawGetLocal(buf, chanLocal)
+					emitI32Load(buf, 0, 2)
+					buf.WriteByte(0x70) // % capacity
+					emitRawConstI32(buf, payloadSize)
+					buf.WriteByte(0x6c)
 					buf.WriteByte(0x6a)
-					buf.WriteByte(0x36)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 12)
+					emitRawSetLocal(buf, slotAddr)
+
+					if aggregate {
+						emitRawGetLocal(buf, slotAddr)
+						emitRawGetLocal(buf, valLocal)
+						emitRawConstI32(buf, payloadSize)
+						ctx.emitMemoryCopy(buf)
+					} else {
+						emitRawGetLocal(buf, slotAddr)
+						emitRawGetLocal(buf, valLocal)
+						_, storeOp, align := fieldLoadStoreInfo(elemType)
+						buf.WriteByte(storeOp)
+						writeUleb128(buf, align)
+						writeUleb128(buf, 0)
+					}
+
+					emitRawGetLocal(buf, chanLocal)
+					emitRawGetLocal(buf, chanLocal)
+					emitI32Load(buf, 12, 2)
+					emitRawConstI32(buf, 1)
+					buf.WriteByte(0x6a)
+					emitI32Store(buf, 12, 2) // count++
 					return nil
 
 				case "recv":
@@ -1851,116 +2412,82 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 					if err := ctx.compileExpr(buf, mem.Target); err != nil {
 						return err
 					}
-					buf.WriteByte(0x21)
-					writeUleb128(buf, chanLocal)
+					emitRawSetLocal(buf, chanLocal)
 
+					optSize := int32(8)
+					if !aggregate && payloadSize > 4 {
+						optSize = 16
+					}
 					optHdr := ctx.allocLocal(valTypeI32)
-					ctx.emitAlloc(buf, 8, optHdr)
+					ctx.emitAlloc(buf, optSize, optHdr)
 
-					// Check count > 0
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-					buf.WriteByte(0x28)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 12) // count
-					buf.WriteByte(0x41)
-					writeSleb128(buf, 0)
-					buf.WriteByte(0x4a) // i32.gt_s
-					buf.WriteByte(0x04) // if
+					emitRawGetLocal(buf, chanLocal)
+					emitI32Load(buf, 12, 2)
+					emitRawConstI32(buf, 0)
+					buf.WriteByte(0x4a) // count > 0
+					buf.WriteByte(0x04)
 					buf.WriteByte(valTypeVoid)
 
-					// optHdr.has_value = 1
-					buf.WriteByte(0x20)
-					writeUleb128(buf, optHdr)
-					buf.WriteByte(0x41)
-					writeSleb128(buf, 1)
-					buf.WriteByte(0x36)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 0)
+					emitRawGetLocal(buf, optHdr)
+					emitRawConstI32(buf, 1)
+					emitI32Store(buf, 0, 2)
 
-					// read_ptr = chan.buffer_ptr + chan.head * 4
-					buf.WriteByte(0x20)
-					writeUleb128(buf, optHdr)
+					slotAddr := ctx.allocLocal(valTypeI32)
+					emitRawGetLocal(buf, chanLocal)
+					emitI32Load(buf, 20, 2)
+					emitRawGetLocal(buf, chanLocal)
+					emitI32Load(buf, 8, 2)
+					emitRawConstI32(buf, payloadSize)
+					buf.WriteByte(0x6c)
+					buf.WriteByte(0x6a)
+					emitRawSetLocal(buf, slotAddr)
 
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-					buf.WriteByte(0x28)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 20) // buffer_ptr
+					if aggregate {
+						newVal := ctx.allocLocal(valTypeI32)
+						ctx.emitAlloc(buf, payloadSize, newVal)
+						emitRawGetLocal(buf, newVal)
+						emitRawGetLocal(buf, slotAddr)
+						emitRawConstI32(buf, payloadSize)
+						ctx.emitMemoryCopy(buf)
+						emitRawGetLocal(buf, optHdr)
+						emitRawGetLocal(buf, newVal)
+						emitI32Store(buf, 4, 2)
+					} else {
+						emitRawGetLocal(buf, optHdr)
+						emitRawGetLocal(buf, slotAddr)
+						loadOp, storeOp, align := fieldLoadStoreInfo(elemType)
+						buf.WriteByte(loadOp)
+						writeUleb128(buf, align)
+						writeUleb128(buf, 0)
+						buf.WriteByte(storeOp)
+						writeUleb128(buf, align)
+						writeUleb128(buf, 4)
+					}
 
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-					buf.WriteByte(0x28)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 8) // head
+					emitRawGetLocal(buf, chanLocal)
+					emitRawGetLocal(buf, chanLocal)
+					emitI32Load(buf, 8, 2)
+					emitRawConstI32(buf, 1)
+					buf.WriteByte(0x6a)
+					emitRawGetLocal(buf, chanLocal)
+					emitI32Load(buf, 0, 2)
+					buf.WriteByte(0x70)
+					emitI32Store(buf, 8, 2) // head = (head+1)%cap
 
-					buf.WriteByte(0x41)
-					writeSleb128(buf, 4)
-					buf.WriteByte(0x6c) // head * 4
-					buf.WriteByte(0x6a) // buffer_ptr + head*4
-
-					buf.WriteByte(0x28) // load val
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 0)
-
-					buf.WriteByte(0x36) // store into optHdr.value
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 4)
-
-					// chan.head = (chan.head + 1) % chan.capacity
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-					buf.WriteByte(0x28)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 8) // head
-					buf.WriteByte(0x41)
-					writeSleb128(buf, 1)
-					buf.WriteByte(0x6a) // head + 1
-
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-					buf.WriteByte(0x28)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 0) // capacity
-					buf.WriteByte(0x70)  // rem_u
-
-					buf.WriteByte(0x36) // store chan.head
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 8)
-
-					// chan.count--
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-					buf.WriteByte(0x28)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 12)
-					buf.WriteByte(0x41)
-					writeSleb128(buf, 1)
+					emitRawGetLocal(buf, chanLocal)
+					emitRawGetLocal(buf, chanLocal)
+					emitI32Load(buf, 12, 2)
+					emitRawConstI32(buf, 1)
 					buf.WriteByte(0x6b)
-					buf.WriteByte(0x36)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 12)
+					emitI32Store(buf, 12, 2) // count--
 
-					buf.WriteByte(0x05) // else (empty channel)
+					buf.WriteByte(0x05)
+					emitRawGetLocal(buf, optHdr)
+					emitRawConstI32(buf, 0)
+					emitI32Store(buf, 0, 2)
+					buf.WriteByte(0x0b)
 
-					// optHdr.has_value = 0
-					buf.WriteByte(0x20)
-					writeUleb128(buf, optHdr)
-					buf.WriteByte(0x41)
-					writeSleb128(buf, 0)
-					buf.WriteByte(0x36)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 0)
-
-					buf.WriteByte(0x0b) // end if
-
-					buf.WriteByte(0x20)
-					writeUleb128(buf, optHdr)
+					emitRawGetLocal(buf, optHdr)
 					return nil
 
 				case "close":
@@ -1968,17 +2495,10 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 					if err := ctx.compileExpr(buf, mem.Target); err != nil {
 						return err
 					}
-					buf.WriteByte(0x21)
-					writeUleb128(buf, chanLocal)
-
-					// chan.is_closed = 1 (at offset 16)
-					buf.WriteByte(0x20)
-					writeUleb128(buf, chanLocal)
-					buf.WriteByte(0x41)
-					writeSleb128(buf, 1)
-					buf.WriteByte(0x36)
-					writeUleb128(buf, 2)
-					writeUleb128(buf, 16)
+					emitRawSetLocal(buf, chanLocal)
+					emitRawGetLocal(buf, chanLocal)
+					emitRawConstI32(buf, 1)
+					emitI32Store(buf, 16, 2)
 					return nil
 				}
 			}
@@ -2115,6 +2635,75 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 	return nil
 }
 
+func emitRawGetLocal(buf *bytes.Buffer, idx uint32) {
+	buf.WriteByte(0x20)
+	writeUleb128(buf, idx)
+}
+
+func emitRawSetLocal(buf *bytes.Buffer, idx uint32) {
+	buf.WriteByte(0x21)
+	writeUleb128(buf, idx)
+}
+
+func emitRawConstI32(buf *bytes.Buffer, val int32) {
+	buf.WriteByte(0x41)
+	writeSleb128(buf, val)
+}
+
+func emitRawSetGlobal(buf *bytes.Buffer, idx uint32) {
+	buf.WriteByte(0x24)
+	writeUleb128(buf, idx)
+}
+
+func emitRawCall(buf *bytes.Buffer, fnIdx uint32) {
+	buf.WriteByte(0x10)
+	writeUleb128(buf, fnIdx)
+}
+
+// payloadLayout returns the byte size of a value when copied inline into a
+// pool/channel slot, and whether the value is an aggregate (pointer to bytes)
+// rather than a scalar. Named structs and fixed arrays are copied inline.
+func (ctx *fnContext) payloadLayout(t UbeType) (int32, bool) {
+	switch tt := t.(type) {
+	case CustomType:
+		if meta, ok := ctx.emitter.structs[tt.Name]; ok && meta.totalSize > 0 {
+			return int32(meta.totalSize), true
+		}
+	case ArrayType:
+		if sz := tt.ByteSize(); sz > 0 {
+			return int32(sz), true
+		}
+	}
+	if t != nil {
+		if sz := t.ByteSize(); sz > 0 {
+			return int32(sz), false
+		}
+	}
+	return 4, false
+}
+
+// emitBoundsCheck traps when idx >= bound using an unsigned comparison, which
+// also rejects negative indices because they appear as huge u32 values.
+func (ctx *fnContext) emitBoundsCheck(buf *bytes.Buffer, idxLocal, boundLocal uint32) {
+	emitRawGetLocal(buf, idxLocal)
+	emitRawGetLocal(buf, boundLocal)
+	buf.WriteByte(0x4f) // i32.ge_u
+	buf.WriteByte(0x04)
+	buf.WriteByte(valTypeVoid)
+	buf.WriteByte(0x00) // unreachable
+	buf.WriteByte(0x0b)
+}
+
+func (ctx *fnContext) emitConstantBoundsCheck(buf *bytes.Buffer, idxLocal uint32, limit int32) {
+	emitRawGetLocal(buf, idxLocal)
+	emitRawConstI32(buf, limit)
+	buf.WriteByte(0x4f) // i32.ge_u
+	buf.WriteByte(0x04)
+	buf.WriteByte(valTypeVoid)
+	buf.WriteByte(0x00) // unreachable
+	buf.WriteByte(0x0b)
+}
+
 func (ctx *fnContext) emitAlloc(buf *bytes.Buffer, size int32, resultLocal uint32) {
 	// Keep all heap allocations 8-byte aligned. WASI writes u64 fields (for
 	// example in filestat) and requires the destination pointer to be aligned.
@@ -2128,6 +2717,13 @@ func (ctx *fnContext) emitAlloc(buf *bytes.Buffer, size int32, resultLocal uint3
 	buf.WriteByte(0x71)
 	buf.WriteByte(0x21)
 	writeUleb128(buf, resultLocal)
+
+	buf.WriteByte(0x20)
+	writeUleb128(buf, resultLocal)
+	buf.WriteByte(0x41)
+	writeSleb128(buf, size)
+	buf.WriteByte(0x6a)
+	emitRawCall(buf, ctx.emitter.FnIndex("__ube_grow_memory"))
 
 	buf.WriteByte(0x20)
 	writeUleb128(buf, resultLocal)
@@ -2165,6 +2761,13 @@ func (ctx *fnContext) emitAllocDyn(buf *bytes.Buffer, sizeLocal, resultLocal uin
 	buf.WriteByte(0x20) // local.get sizeLocal
 	writeUleb128(buf, sizeLocal)
 	buf.WriteByte(0x6a) // i32.add
+	emitRawCall(buf, ctx.emitter.FnIndex("__ube_grow_memory"))
+
+	buf.WriteByte(0x20) // local.get resultLocal
+	writeUleb128(buf, resultLocal)
+	buf.WriteByte(0x20) // local.get sizeLocal
+	writeUleb128(buf, sizeLocal)
+	buf.WriteByte(0x6a) // i32.add
 	buf.WriteByte(0x24) // global.set __arena_pointer
 	writeUleb128(buf, 0)
 
@@ -2174,6 +2777,66 @@ func (ctx *fnContext) emitAllocDyn(buf *bytes.Buffer, sizeLocal, resultLocal uin
 		emitI32Const(buf, 1) // 1 = dynamic slice buffer
 		emitCallIdx(buf, ctx.emitter.traceImports["arena_alloc"])
 	}
+}
+
+// emitAllocHeap allocates from the persistent heap (global 1), which is never
+// rewound by arena exit. Used by promote() and by long-lived pool/channel
+// metadata.
+func (ctx *fnContext) emitAllocHeap(buf *bytes.Buffer, size int32, resultLocal uint32) {
+	buf.WriteByte(0x23) // global.get __heap_pointer
+	writeUleb128(buf, 1)
+	buf.WriteByte(0x41)
+	writeSleb128(buf, 7)
+	buf.WriteByte(0x6a)
+	buf.WriteByte(0x41)
+	writeSleb128(buf, -8)
+	buf.WriteByte(0x71)
+	buf.WriteByte(0x21)
+	writeUleb128(buf, resultLocal)
+
+	buf.WriteByte(0x20)
+	writeUleb128(buf, resultLocal)
+	buf.WriteByte(0x41)
+	writeSleb128(buf, size)
+	buf.WriteByte(0x6a)
+	emitRawCall(buf, ctx.emitter.FnIndex("__ube_grow_memory"))
+
+	buf.WriteByte(0x20)
+	writeUleb128(buf, resultLocal)
+	buf.WriteByte(0x41)
+	writeSleb128(buf, size)
+	buf.WriteByte(0x6a)
+	buf.WriteByte(0x24) // global.set __heap_pointer
+	writeUleb128(buf, 1)
+}
+
+// emitAllocHeapDyn is emitAllocHeap with a runtime byte count.
+func (ctx *fnContext) emitAllocHeapDyn(buf *bytes.Buffer, sizeLocal, resultLocal uint32) {
+	buf.WriteByte(0x23)
+	writeUleb128(buf, 1)
+	buf.WriteByte(0x41)
+	writeSleb128(buf, 7)
+	buf.WriteByte(0x6a)
+	buf.WriteByte(0x41)
+	writeSleb128(buf, -8)
+	buf.WriteByte(0x71)
+	buf.WriteByte(0x21)
+	writeUleb128(buf, resultLocal)
+
+	buf.WriteByte(0x20)
+	writeUleb128(buf, resultLocal)
+	buf.WriteByte(0x20)
+	writeUleb128(buf, sizeLocal)
+	buf.WriteByte(0x6a)
+	emitRawCall(buf, ctx.emitter.FnIndex("__ube_grow_memory"))
+
+	buf.WriteByte(0x20)
+	writeUleb128(buf, resultLocal)
+	buf.WriteByte(0x20)
+	writeUleb128(buf, sizeLocal)
+	buf.WriteByte(0x6a)
+	buf.WriteByte(0x24)
+	writeUleb128(buf, 1)
 }
 
 // emitMemoryCopy emits wasm memory.copy (bulk-memory, 0xfc 0x0a). Stack

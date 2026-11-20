@@ -25,6 +25,9 @@ type TraceScopeInfo struct {
 	ParentID int32
 }
 
+// LastTraceScopes preserves trace scopes emitted during the most recent compilation.
+var LastTraceScopes []TraceScopeInfo
+
 // EmitWasm compiles an AST program directly into WebAssembly binary bytecode (.wasm)
 // with zero external toolchains (no clang, no zig, no C headers).
 func EmitWasm(prog *Program) (wasmBytes []byte, err error) {
@@ -40,7 +43,11 @@ func EmitWasmWithConfig(prog *Program, cfg EmitWasmConfig) (wasmBytes []byte, er
 	}()
 	emitter := newWasmEmitter()
 	emitter.memTrace = cfg.MemTrace
-	return emitter.compile(prog)
+	res, err := emitter.compile(prog)
+	if err == nil {
+		LastTraceScopes = emitter.TraceScopes
+	}
+	return res, err
 }
 
 const (
@@ -106,6 +113,7 @@ type wasmEmitter struct {
 	traceImports  map[string]uint32
 	nextScopeID   int32
 	TraceScopes   []TraceScopeInfo
+	userExports   map[string]uint32
 }
 
 func newWasmEmitter() *wasmEmitter {
@@ -121,6 +129,7 @@ func newWasmEmitter() *wasmEmitter {
 		typeIDs:       make(map[string]int32),
 		moduleAliases: make(map[string]string),
 		traceImports:  make(map[string]uint32),
+		userExports:   make(map[string]uint32),
 		dataOffset:    staticDataOff,
 		nextScopeID:   1,
 	}
@@ -306,6 +315,19 @@ func (e *wasmEmitter) compile(prog *Program) ([]byte, error) {
 	// Compute memory layout, natural alignments, and promoted embedded fields
 	e.computeStructLayouts(prog, structDecls, structOrder)
 
+	// Built-in nominal types. UbeHandle is exposed by the typechecker as a
+	// struct with index/gen fields, so codegen must know its layout too.
+	if _, exists := e.structs["UbeHandle"]; !exists {
+		e.structs["UbeHandle"] = structMeta{
+			fieldOffsets: map[string]int{"index": 0, "gen": 4},
+			fieldTypes: map[string]UbeType{
+				"index": PrimitiveType{Name: "u32"},
+				"gen":   PrimitiveType{Name: "u32"},
+			},
+			totalSize: 8,
+		}
+	}
+
 	// Intern static boolean headers
 	e.trueHeader = e.internString("true")
 	e.falseHeader = e.internString("false")
@@ -349,6 +371,13 @@ func (e *wasmEmitter) compile(prog *Program) ([]byte, error) {
 				if fn.Name == "main" {
 					mainFn = fn
 				}
+				if fn.IsExport {
+					short := fn.Name
+					if idx := strings.LastIndexByte(short, '.'); idx >= 0 {
+						short = short[idx+1:]
+					}
+					e.userExports[short] = fnIdx
+				}
 			}
 		}
 	}
@@ -378,6 +407,7 @@ func (e *wasmEmitter) compile(prog *Program) ([]byte, error) {
 	// Assemble the helper pipeline: shared target-agnostic helpers first,
 	// then the target layers' contributions (print runtime, ABI helpers).
 	layerHelpers := []HelperSpec{
+		{Name: "__ube_grow_memory", Params: []byte{valTypeI32}, Results: []byte{}},
 		{Name: "__str_concat", Params: []byte{valTypeI32, valTypeI32}, Results: []byte{valTypeI32}},
 		{Name: "__str_eq", Params: []byte{valTypeI32, valTypeI32}, Results: []byte{valTypeI32}},
 		{Name: "__i32_to_str", Params: []byte{valTypeI32}, Results: []byte{valTypeI32}},
@@ -385,11 +415,12 @@ func (e *wasmEmitter) compile(prog *Program) ([]byte, error) {
 		{Name: "__f64_to_str", Params: []byte{valTypeF64}, Results: []byte{valTypeI32}},
 	}
 	sharedBodies := map[string]func() []byte{
-		"__str_concat": e.buildStrConcatFunc,
-		"__str_eq":     e.buildStrEqFunc,
-		"__i32_to_str": e.buildIntToStrFunc,
-		"__i64_to_str": e.buildInt64ToStrFunc,
-		"__f64_to_str": e.buildF64ToStrFunc,
+		"__ube_grow_memory": e.buildGrowMemoryFunc,
+		"__str_concat":      e.buildStrConcatFunc,
+		"__str_eq":          e.buildStrEqFunc,
+		"__i32_to_str":      e.buildIntToStrFunc,
+		"__i64_to_str":      e.buildInt64ToStrFunc,
+		"__f64_to_str":      e.buildF64ToStrFunc,
 	}
 	// ABI helpers (Canonical ABI) then host helpers (print runtime).
 	if abi := activeAbiLayer(); abi != nil {
@@ -508,9 +539,13 @@ type fnContext struct {
 	loopBreakDepths    []int
 	loopContinueDepths []int
 	loopArenaLocals    []uint32
-	currentScopeID     int32
-	ir                 *IRBuilder
-	localPool          *LocalPool
+	// arenaUnwindLocals holds the saved __arena_pointer watermark for every
+	// active `arena` statement/expression. A `return` must restore the
+	// outermost one before leaving, or the whole arena allocation leaks.
+	arenaUnwindLocals []uint32
+	currentScopeID    int32
+	ir                *IRBuilder
+	localPool         *LocalPool
 }
 
 func (ctx *fnContext) pushDeferScope() {
@@ -765,20 +800,28 @@ func (e *wasmEmitter) assembleBinary() ([]byte, error) {
 	var memSec bytes.Buffer
 	writeUleb128(&memSec, 1)
 	memSec.WriteByte(0x01)
-	writeUleb128(&memSec, 256)
-	writeUleb128(&memSec, 1024)
+	writeUleb128(&memSec, 512)   // 32 MiB initial: 16 MiB arena + 16 MiB persistent heap
+	writeUleb128(&memSec, 32768) // 2 GiB maximum
 	writeSection(&out, secMemory, memSec.Bytes())
 
 	heapStart := uint32(4096)
 	if e.dataOffset >= heapStart {
 		heapStart = ((e.dataOffset + 4095) / 4096) * 4096
 	}
+	const persistentHeapStart = uint32(16 * 1024 * 1024)
 	var globSec bytes.Buffer
-	writeUleb128(&globSec, 1)
+	writeUleb128(&globSec, 2)
 	globSec.WriteByte(valTypeI32)
 	globSec.WriteByte(0x01)
 	globSec.WriteByte(0x41)
 	writeSleb128(&globSec, int32(heapStart))
+	globSec.WriteByte(0x0b)
+	// Global 1: persistent heap pointer. Values promoted out of an arena are
+	// copied here so a later arena reset cannot reclaim them.
+	globSec.WriteByte(valTypeI32)
+	globSec.WriteByte(0x01)
+	globSec.WriteByte(0x41)
+	writeSleb128(&globSec, int32(persistentHeapStart))
 	globSec.WriteByte(0x0b)
 	writeSection(&out, secGlobal, globSec.Bytes())
 
@@ -792,7 +835,10 @@ func (e *wasmEmitter) assembleBinary() ([]byte, error) {
 			}
 		}
 	}
-	totalExports := 2 + len(abiExportIdx) // memory, _start, abi exports
+
+	userExportIdx := e.userExports
+
+	totalExports := 2 + len(abiExportIdx) + len(userExportIdx) // memory, _start, abi exports, user exports
 	writeUleb128(&expSec, uint32(totalExports))
 
 	writeString(&expSec, "memory")
@@ -813,6 +859,18 @@ func (e *wasmEmitter) assembleBinary() ([]byte, error) {
 		writeString(&expSec, name)
 		expSec.WriteByte(0x00)
 		writeUleb128(&expSec, abiExportIdx[name])
+	}
+
+	// Deterministic order: sort user export names.
+	userNames := make([]string, 0, len(userExportIdx))
+	for name := range userExportIdx {
+		userNames = append(userNames, name)
+	}
+	sort.Strings(userNames)
+	for _, name := range userNames {
+		writeString(&expSec, name)
+		expSec.WriteByte(0x00)
+		writeUleb128(&expSec, userExportIdx[name])
 	}
 	writeSection(&out, secExport, expSec.Bytes())
 

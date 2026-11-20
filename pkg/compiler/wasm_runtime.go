@@ -7,6 +7,61 @@ import (
 	"strings"
 )
 
+func (e *wasmEmitter) buildGrowMemoryFunc() []byte {
+	var body bytes.Buffer
+
+	// param 0: req_end (i32)
+	// local 1: current_bytes
+	// local 2: needed_pages
+	body.WriteByte(0x3f) // memory.size
+	body.WriteByte(0x00)
+	emitI32Const(&body, 16)
+	body.WriteByte(0x74) // i32.shl
+	emitLocalSet(&body, 1)
+
+	emitLocalGet(&body, 0)
+	emitLocalGet(&body, 1)
+	body.WriteByte(0x4b) // i32.gt_u: req_end > current_bytes
+	body.WriteByte(0x04)
+	body.WriteByte(valTypeVoid)
+
+	// needed = ((req_end - current + 65535) >> 16) + 16 pages of slack.
+	emitLocalGet(&body, 0)
+	emitLocalGet(&body, 1)
+	body.WriteByte(0x6b) // i32.sub
+	emitI32Const(&body, 65535)
+	body.WriteByte(0x6a) // i32.add
+	emitI32Const(&body, 16)
+	body.WriteByte(0x76) // i32.shr_u
+	emitI32Const(&body, 16)
+	body.WriteByte(0x6a) // i32.add
+	emitLocalSet(&body, 2)
+
+	emitLocalGet(&body, 2)
+	body.WriteByte(0x40) // memory.grow
+	body.WriteByte(0x00)
+	emitI32Const(&body, -1)
+	body.WriteByte(0x46) // i32.eq
+	body.WriteByte(0x04)
+	body.WriteByte(valTypeVoid)
+	body.WriteByte(0x00) // unreachable: out of memory
+	body.WriteByte(0x0b)
+
+	body.WriteByte(0x0b)
+	body.WriteByte(0x0b)
+
+	var full bytes.Buffer
+	writeUleb128(&full, 1)
+	writeUleb128(&full, 2)
+	full.WriteByte(valTypeI32)
+	full.Write(body.Bytes())
+
+	var res bytes.Buffer
+	writeUleb128(&res, uint32(full.Len()))
+	res.Write(full.Bytes())
+	return res.Bytes()
+}
+
 func (e *wasmEmitter) buildIntToStrFunc() []byte {
 	var body bytes.Buffer
 

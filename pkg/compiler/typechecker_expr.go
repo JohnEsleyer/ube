@@ -377,7 +377,14 @@ func (tc *Typechecker) inferExpr(expr Expr, env *TypeEnvironment) (UbeType, erro
 
 	case *CastExpr:
 		targetT := tc.resolveType(e.TargetType)
-		tc.pinLiteral(e.Expr, targetT)
+		// A literal can take the cast's target type directly, but a compound
+		// operand such as (i + 1) must infer its own operand types first; then
+		// the cast is applied at the boundary. Pinning literals inside that
+		// binary expression to the target type wrongly forces `i + 1` to be
+		// f32 when the cast is `as f32`.
+		if _, isBinary := e.Expr.(*BinaryExpr); !isBinary {
+			tc.pinLiteral(e.Expr, targetT)
+		}
 		srcT, err := tc.inferExpr(e.Expr, env)
 		if err != nil {
 			return nil, err
@@ -926,6 +933,30 @@ func (tc *Typechecker) inferExpr(expr Expr, env *TypeEnvironment) (UbeType, erro
 							return nil, fmt.Errorf("[%s] Cannot call 'clear' on immutable slice '%s'", e.At, root)
 						}
 					}
+				}
+				return PrimitiveType{Name: "void"}, nil
+			}
+			if _, ok := tgtT.(SliceType); ok && mem.Member == "reserve" {
+				if len(e.Args) != 1 {
+					return nil, fmt.Errorf("[%s] reserve expects 1 argument (capacity)", e.At)
+				}
+				if root := assignmentRoot(mem.Target); root != "" {
+					if info, found := env.LookupVar(root); found {
+						if info.IsView {
+							return nil, fmt.Errorf("[%s] cannot call mutating method 'reserve' on view '%s'", e.At, root)
+						}
+						if !info.IsMut {
+							return nil, fmt.Errorf("[%s] cannot call 'reserve' on immutable slice '%s'", e.At, root)
+						}
+					}
+				}
+				tc.pinLiteral(e.Args[0], PrimitiveType{Name: "i32"})
+				argT, err := tc.inferExpr(e.Args[0], env)
+				if err != nil {
+					return nil, err
+				}
+				if !integerType(argT) {
+					return nil, fmt.Errorf("[%s] reserve capacity must be an integer, got '%s'", e.At, argT)
 				}
 				return PrimitiveType{Name: "void"}, nil
 			}

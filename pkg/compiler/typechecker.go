@@ -410,6 +410,42 @@ func (tc *Typechecker) Check(prog *Program) error {
 		tc.ModuleAliases = make(map[string]string)
 	}
 	if prog != nil {
+		declLocs := make(map[string]SourceLocation)
+		for _, decl := range prog.Decls {
+			switch d := decl.(type) {
+			case *StructDecl:
+				key := "struct:" + d.Name
+				if prev, exists := declLocs[key]; exists {
+					return fmt.Errorf("[%s] duplicate declaration of struct '%s' (previously declared at %s)", d.At, d.Name, prev)
+				}
+				declLocs[key] = d.At
+
+			case *EnumDecl:
+				key := "enum:" + d.Name
+				if prev, exists := declLocs[key]; exists {
+					return fmt.Errorf("[%s] duplicate declaration of enum '%s' (previously declared at %s)", d.At, d.Name, prev)
+				}
+				declLocs[key] = d.At
+
+			case *TraitDecl:
+				key := "trait:" + d.Name
+				if prev, exists := declLocs[key]; exists {
+					return fmt.Errorf("[%s] duplicate declaration of trait '%s' (previously declared at %s)", d.At, d.Name, prev)
+				}
+				declLocs[key] = d.At
+
+			case *FnDecl:
+				key := "fn:" + d.Name
+				if d.Receiver != nil {
+					key = "method:" + d.Receiver.Type.String() + "." + d.Name
+				}
+				if prev, exists := declLocs[key]; exists {
+					return fmt.Errorf("[%s] duplicate declaration of '%s' (previously declared at %s)", d.At, key[strings.Index(key, ":")+1:], prev)
+				}
+				declLocs[key] = d.At
+			}
+		}
+
 		for alias, canonical := range prog.ModuleAliases {
 			tc.ModuleAliases[alias] = canonical
 		}

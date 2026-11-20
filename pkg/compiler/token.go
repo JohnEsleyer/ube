@@ -44,6 +44,7 @@ const (
 	TokenDefer    TokenType = "defer"
 	TokenTrait    TokenType = "trait"
 	TokenAs       TokenType = "as"
+	TokenExport   TokenType = "export"
 
 	// Format Strings
 	TokenFormatString TokenType = "FORMAT_STRING"

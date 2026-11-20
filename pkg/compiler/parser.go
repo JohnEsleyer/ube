@@ -124,7 +124,7 @@ func setDeclPackage(d Decl, pkg string) {
 func (p *Parser) synchronizeDecl() {
 	for !p.check(TokenEOF) {
 		switch p.peek(0).Type {
-		case TokenPackage, TokenPub, TokenFn, TokenStruct, TokenEnum, TokenExtern, TokenImport, TokenTrait:
+		case TokenPackage, TokenPub, TokenExport, TokenFn, TokenStruct, TokenEnum, TokenExtern, TokenImport, TokenTrait:
 			return
 		}
 		p.advance()
@@ -146,6 +146,18 @@ func (p *Parser) parseDeclSafe() (d Decl, perr *parseError) {
 }
 
 func (p *Parser) parseDecl() Decl {
+	if p.check(TokenExport) {
+		p.advance()
+		if p.check(TokenFn) {
+			fn := p.parseFnDecl()
+			fn.IsExport = true
+			fn.IsPub = true
+			return fn
+		}
+		p.errorAt(p.peek(0).Loc, "expected 'fn' after 'export'")
+		return nil
+	}
+
 	isPub := false
 	if p.check(TokenPub) {
 		p.advance()

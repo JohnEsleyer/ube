@@ -705,13 +705,14 @@ func (m *Monomorphizer) specializeFunc(name string, args []UbeType, pending *[]D
 	}
 
 	specDecl := &FnDecl{
-		At:      tmpl.At,
-		Name:    specName,
-		Package: tmpl.Package,
-		IsPub:   tmpl.IsPub,
-		Params:  params,
-		RetType: substituteType(tmpl.RetType, subMap),
-		Body:    substituteBlock(tmpl.Body, subMap),
+		At:       tmpl.At,
+		Name:     specName,
+		Package:  tmpl.Package,
+		IsPub:    tmpl.IsPub,
+		IsExport: tmpl.IsExport,
+		Params:   params,
+		RetType:  substituteType(tmpl.RetType, subMap),
+		Body:     substituteBlock(tmpl.Body, subMap),
 	}
 	m.concreteFunc[specName] = specDecl
 	*pending = append(*pending, specDecl)

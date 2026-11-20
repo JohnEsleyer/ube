@@ -33,6 +33,7 @@ var keywords = map[string]TokenType{
 	"spawn":    TokenSpawn,
 	"select":   TokenSelect,
 	"extern":   TokenExtern,
+	"export":   TokenExport,
 	"or_else":  TokenOrElse,
 	"import":   TokenImport,
 	"defer":    TokenDefer,

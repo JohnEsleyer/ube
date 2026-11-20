@@ -944,6 +944,12 @@ func (tc *Typechecker) loopBodyEscapes(body *BlockStmt, loopDepth int, env *Type
 			if root != "" {
 				if vi, found := env.LookupVar(root); found {
 					if vi.LoopDepth < loopDepth {
+						// Only variables that can hold arena allocations (slices, strings, aggregates)
+						// are treated as escaping mutations. Scalar primitives (integers, floats, bools)
+						// do not allocate in or retain references to arena memory.
+						if !tc.hasLifetime(vi.Type) {
+							continue
+						}
 						return true
 					}
 				}

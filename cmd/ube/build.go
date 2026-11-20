@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -74,6 +75,13 @@ func build(args []string) error {
 	if err != nil {
 		stopAnim()
 		return fmt.Errorf("failed to compile to WebAssembly: %w", err)
+	}
+
+	if dir := filepath.Dir(output); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			stopAnim()
+			return fmt.Errorf("failed to create output directory %s: %w", dir, err)
+		}
 	}
 
 	if writeErr := os.WriteFile(output, wasmBytes, 0755); writeErr != nil {

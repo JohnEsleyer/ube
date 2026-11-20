@@ -139,6 +139,7 @@ type FnDecl struct {
 	Name       string
 	Package    string
 	IsPub      bool
+	IsExport   bool
 	TypeParams []TypeParam
 	Receiver   *FieldDecl
 	Params     []FieldDecl
@@ -294,6 +295,12 @@ type LoopControlStmt struct {
 func (s *LoopControlStmt) Loc() SourceLocation { return s.At }
 func (s *LoopControlStmt) stmtNode()           {}
 
+// SpawnStmt is source-level `spawn f(args...)`.
+//
+// The backend lowers it to a direct call: execution is cooperative and the
+// callee runs synchronously on the current thread. It is not a thread or
+// coroutine primitive; the flat-value rule plus Chan[T] provides the
+// concurrency safety model.
 type SpawnStmt struct {
 	At   SourceLocation
 	Call *CallExpr

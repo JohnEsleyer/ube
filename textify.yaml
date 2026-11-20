@@ -22,15 +22,15 @@ max_file_size: 512000
 #   textify start --group=wasi2  -> WASI 0.2 component-model backend + stdlib only
 #   textify start --group=frontend -> target-agnostic compiler frontend + CLI
 groups:
-  cli: signatures
+  cli: full
   compiler: fll
   frontend: signatures
   wasi1: full
   wasi2: full
-  common_std: signatures
-  wasm_binary: signatures
-  lsp: signatures
-  formatter: signatures
+  common_std: full
+  wasm_binary: full
+  lsp: full
+  formatter: full
   wasm_sandbox: full
   tests: signatures
   docs: full

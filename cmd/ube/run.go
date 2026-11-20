@@ -61,6 +61,9 @@ func run(args []string) error {
 	stopAnim := startSpinner("compiling " + fileName + "...")
 	start := time.Now()
 
+	if memTrace {
+		runTarget = "wasi1"
+	}
 	backend := getBackend(runTarget)
 	applyStdlibOverlay(backend)
 
@@ -109,6 +112,24 @@ func run(args []string) error {
 	stopAnim()
 
 	fmt.Printf("%s %s %s\n", paint("◆", colorPurpleBold), paint("Compiled", colorPurple), paint(fmt.Sprintf("%s (%s)", fileName, elapsed), colorDim))
+
+	if memTrace {
+		for _, sc := range compiler.LastTraceScopes {
+			tracker.Scopes[sc.ID] = ScopeMeta{
+				ID:       sc.ID,
+				Name:     sc.Name,
+				File:     sc.File,
+				Line:     sc.Line,
+				Kind:     ScopeKind(sc.Kind),
+				ParentID: sc.ParentID,
+			}
+		}
+		runErr := runWasmtimeInProcessWithTracker(wasmPath, programArgs, tracker)
+		if tracker != nil {
+			tracker.PrintReport(ai)
+		}
+		return runErr
+	}
 
 	// Execute via wasmtime runtime with native component-model support
 	cmd, cmdErr := wasmRuntimeCommand(wasmPath, programArgs)

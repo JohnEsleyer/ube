@@ -27,9 +27,16 @@ type coreImport struct {
 	typeIdx uint32
 }
 
+type coreExport struct {
+	name string
+	kind byte
+	idx  uint32
+}
+
 type parsedCoreModule struct {
 	types   []wasm.FuncType
 	imports []coreImport
+	exports []coreExport
 }
 
 // WrapCoreModuleIntoComponent wraps a compiled core WebAssembly module into a
@@ -165,7 +172,30 @@ func parseCoreModuleImports(coreBytes []byte) (*parsedCoreModule, error) {
 					typeIdx: typeIdx,
 				})
 			}
-		}
+		
+		case 7: // Export
+			cnt, off, err := readUleb(sec)
+			if err != nil {
+				return nil, err
+			}
+			for i := uint32(0); i < cnt; i++ {
+				fLen, n, err := readUleb(sec[off:])
+				if err != nil {
+					return nil, err
+				}
+				off += n
+				fName := string(sec[off : off+int(fLen)])
+				off += int(fLen)
+				kind := sec[off]
+				off++
+				idx, n, err := readUleb(sec[off:])
+				if err != nil {
+					return nil, err
+				}
+				off += n
+				out.exports = append(out.exports, coreExport{name: fName, kind: kind, idx: idx})
+			}
+}
 	}
 	return out, nil
 }
@@ -192,6 +222,10 @@ var witLowerOpts = map[string]canonOptsSpec{
 	"ube:graphics/gpu@0.2.0#setup":                                                    {},
 	"ube:graphics/gpu@0.2.0#set-vertices":                                             {memory: true},
 	"ube:graphics/gpu@0.2.0#draw-frame":                                               {},
+	"ube:graphics/input@0.2.0#is-key-down":                                            {},
+	"ube:graphics/input@0.2.0#is-mouse-down":                                          {},
+	"ube:graphics/input@0.2.0#mouse-x":                                                {},
+	"ube:graphics/input@0.2.0#mouse-y":                                                {},
 	"wasi:cli/stdout@0.2.0#get-stdout":                                                {},
 	"wasi:cli/stderr@0.2.0#get-stderr":                                                {},
 	"wasi:cli/stdin@0.2.0#get-stdin":                                                  {},
@@ -604,6 +638,17 @@ func (cb *compBuilder) compInstFromFuncExport(name string, fnIdx uint32) uint32 
 	return idx
 }
 
+func (cb *compBuilder) emitExportFunc(name string, fnIdx uint32) {
+	var sec bytes.Buffer
+	sec.WriteByte(0x01)
+	sec.WriteByte(0x00)
+	appendCompStr(&sec, name)
+	sec.WriteByte(0x01) // func
+	sec.Write(wasm.AppendUleb128(nil, fnIdx))
+	sec.WriteByte(0x00) // option<externdesc> = None
+	appendCompSec(&cb.out, wasm.ComponentSectionExport, sec.Bytes())
+}
+
 func (cb *compBuilder) emitExportInstance(name string, instIdx uint32) {
 	var sec bytes.Buffer
 	sec.WriteByte(0x01)
@@ -798,6 +843,9 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 	neededMod := map[string]bool{}
 
 	for _, imp := range parsed.imports {
+		if strings.HasPrefix(imp.module, "ube_trace") {
+			continue
+		}
 		if !strings.HasPrefix(imp.module, "wasi:") && !strings.HasPrefix(imp.module, "ube:") {
 			return nil, fmt.Errorf("wasi2: cannot package non-WASI/non-Ube core import %s.%s into a WASI 0.2 component", imp.module, imp.name)
 		}
@@ -1242,6 +1290,32 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 		compFuncs["ube:graphics/gpu@0.2.0#draw-frame"] = cb.aliasCompFunc(iIdx, "draw-frame")
 	}
 
+	if neededMod["ube:graphics/input@0.2.0"] {
+		var ib instTypeBuilder
+		keyFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{{"code", uint32(compValU32)}}, true, uint32(compValBool)))
+		ib.exportFunc("is-key-down", keyFnT)
+
+		mouseBtnFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{{"button", uint32(compValU32)}}, true, uint32(compValBool)))
+		ib.exportFunc("is-mouse-down", mouseBtnFnT)
+
+		coordFnT := ib.addDefType(encodeFuncType(nil, true, uint32(compValF32)))
+		ib.exportFunc("mouse-x", coordFnT)
+		ib.exportFunc("mouse-y", coordFnT)
+
+		tIdx := cb.emitType(ib.encode())
+		iIdx := cb.emitImportInstance("ube:graphics/input@0.2.0", tIdx)
+		compFuncs["ube:graphics/input@0.2.0#is-key-down"] = cb.aliasCompFunc(iIdx, "is-key-down")
+		compFuncs["ube:graphics/input@0.2.0#is-mouse-down"] = cb.aliasCompFunc(iIdx, "is-mouse-down")
+		compFuncs["ube:graphics/input@0.2.0#mouse-x"] = cb.aliasCompFunc(iIdx, "mouse-x")
+		compFuncs["ube:graphics/input@0.2.0#mouse-y"] = cb.aliasCompFunc(iIdx, "mouse-y")
+	}
+
 	// Emit canon resource.drop for any imported [resource-drop]* functions.
 	dropCoreFuncs := map[string]uint32{}
 	for _, imp := range parsed.imports {
@@ -1265,14 +1339,69 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 		shimFuncs[i] = cb.aliasCoreFunc(shimInst, fmt.Sprintf("f%d", i))
 	}
 
+		// Build a dummy trace module if ube_trace is imported
+	hasTrace := false
+	for _, imp := range parsed.imports {
+		if strings.HasPrefix(imp.module, "ube_trace") {
+			hasTrace = true
+			break
+		}
+	}
+	var traceInstIdx uint32
+	if hasTrace {
+		var tMod wasm.Module
+		voidIdx := tMod.AddType(wasm.FuncType{})
+		for i, imp := range parsed.imports {
+			if strings.HasPrefix(imp.module, "ube_trace") {
+				fIdx := uint32(len(tMod.Functions))
+				// If import has params/results, use its actual type
+				if int(imp.typeIdx) < len(parsed.types) {
+					ft := parsed.types[imp.typeIdx]
+					actIdx := tMod.AddType(ft)
+					tMod.Functions = append(tMod.Functions, actIdx)
+				} else {
+					tMod.Functions = append(tMod.Functions, voidIdx)
+				}
+				var body wasm.Buffer
+				// If it has results, return zero
+				if int(imp.typeIdx) < len(parsed.types) && len(parsed.types[imp.typeIdx].Results) > 0 {
+					body.EmitI32Const(0)
+				}
+				body.Emit(wasm.OpEnd)
+				tMod.Bodies = append(tMod.Bodies, wasm.FunctionBody{Code: body.Bytes})
+				tMod.Exports = append(tMod.Exports, wasm.ExportEntry{
+					Name: imp.name,
+					Kind: wasm.KindFunc,
+					Index: fIdx,
+				})
+				_ = i
+			}
+		}
+		traceCoreBytes, err := tMod.Encode()
+		if err != nil {
+			return nil, err
+		}
+		tModIdx := cb.emitCoreModule(traceCoreBytes)
+		traceInstIdx = cb.coreInstInstantiate(tModIdx, nil)
+	}
+
 	// Build per-module core instances for main's imports.
 	modExports := map[string][]coreExportSpec{}
 	loweredSlotByKey := map[string]uint32{}
 	for _, item := range lowered {
 		loweredSlotByKey[item.imp.module+"#"+item.imp.name] = item.shimSlot
 	}
-	for _, imp := range parsed.imports {
+		for _, imp := range parsed.imports {
 		key := imp.module + "#" + imp.name
+		if strings.HasPrefix(imp.module, "ube_trace") {
+			fnAlias := cb.aliasCoreFunc(traceInstIdx, imp.name)
+			modExports[imp.module] = append(modExports[imp.module], coreExportSpec{
+				name: imp.name,
+				sort: 0x00,
+				idx:  fnAlias,
+			})
+			continue
+		}
 		if dropIdx, isDrop := dropCoreFuncs[key]; isDrop {
 			modExports[imp.module] = append(modExports[imp.module], coreExportSpec{
 				name: imp.name,
@@ -1339,6 +1468,31 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 	runCompFn := cb.canonLift(runCoreFn, runFnT)
 	runCompInst := cb.compInstFromFuncExport("run", runCompFn)
 	cb.emitExportInstance("wasi:cli/run@0.2.0", runCompInst)
+
+	// Lift user exports (e.g. init, tick) if present in core exports
+	for _, exp := range parsed.exports {
+		if exp.kind != 0 || exp.name == "_start" || exp.name == "cabi_realloc" || exp.name == "memory" {
+			continue
+		}
+		coreFn := cb.aliasCoreFunc(mainInst, exp.name)
+		switch exp.name {
+		case "init":
+			initFnT := cb.emitType(encodeFuncType(nil, false, 0))
+			initCompFn := cb.canonLift(coreFn, initFnT)
+			cb.emitExportFunc("init", initCompFn)
+		case "tick":
+			tickFnT := cb.emitType(encodeFuncType([]struct {
+				name string
+				ty   uint32
+			}{{"dt", uint32(compValF32)}}, true, uint32(compValBool)))
+			tickCompFn := cb.canonLift(coreFn, tickFnT)
+			cb.emitExportFunc("tick", tickCompFn)
+		default:
+			fnT := cb.emitType(encodeFuncType(nil, false, 0))
+			compFn := cb.canonLift(coreFn, fnT)
+			cb.emitExportFunc(exp.name, compFn)
+		}
+	}
 
 	return cb.out.Bytes(), nil
 }

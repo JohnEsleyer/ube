@@ -271,7 +271,7 @@ func (ctx *fnContext) callReturnsValue(call *CallExpr) bool {
 	}
 	if mem, ok := call.Callee.(*MemberExpr); ok {
 		switch mem.Member {
-		case "push", "clear", "resize", "append", "append_str", "append_int", "append_char", "send", "close":
+		case "push", "clear", "resize", "reserve", "append", "append_str", "append_int", "append_char", "send", "close":
 			return false
 		}
 		if call.ReceiverType != nil {
@@ -551,19 +551,20 @@ func (ctx *fnContext) compileStringBuilderAppend(buf *bytes.Buffer, target Expr,
 	emitLocalSet(buf, newCap)
 
 	newBuf := ctx.allocLocal(valTypeI32)
-	buf.WriteByte(0x23)
-	writeUleb128(buf, 0)
-	emitI32Const(buf, 7)
-	buf.WriteByte(0x6a)
-	emitI32Const(buf, -8)
-	buf.WriteByte(0x71)
-	emitLocalSet(buf, newBuf)
+	curBuf := ctx.allocLocal(valTypeI32)
+	emitLocalGet(buf, sbLocal)
+	emitI32Load(buf, 0, 2)
+	emitLocalSet(buf, curBuf)
 
-	emitLocalGet(buf, newBuf)
-	emitLocalGet(buf, newCap)
-	buf.WriteByte(0x6a)
-	buf.WriteByte(0x24)
-	writeUleb128(buf, 0)
+	emitLocalGet(buf, curBuf)
+	emitI32Const(buf, 16777216)
+	buf.WriteByte(0x4f) // i32.ge_u
+	buf.WriteByte(0x04) // if
+	buf.WriteByte(valTypeVoid)
+	ctx.emitAllocHeapDyn(buf, newCap, newBuf)
+	buf.WriteByte(0x05) // else
+	ctx.emitAllocDyn(buf, newCap, newBuf)
+	buf.WriteByte(0x0b) // end
 
 	copyIdx := ctx.allocLocal(valTypeI32)
 	emitI32Const(buf, 0)
@@ -712,19 +713,20 @@ func (ctx *fnContext) compileStringBuilderAppendChar(buf *bytes.Buffer, target E
 	emitLocalSet(buf, newCap)
 
 	newBuf := ctx.allocLocal(valTypeI32)
-	buf.WriteByte(0x23)
-	writeUleb128(buf, 0)
-	emitI32Const(buf, 7)
-	buf.WriteByte(0x6a)
-	emitI32Const(buf, -8)
-	buf.WriteByte(0x71)
-	emitLocalSet(buf, newBuf)
+	curBuf := ctx.allocLocal(valTypeI32)
+	emitLocalGet(buf, sbLocal)
+	emitI32Load(buf, 0, 2)
+	emitLocalSet(buf, curBuf)
 
-	emitLocalGet(buf, newBuf)
-	emitLocalGet(buf, newCap)
-	buf.WriteByte(0x6a)
-	buf.WriteByte(0x24)
-	writeUleb128(buf, 0)
+	emitLocalGet(buf, curBuf)
+	emitI32Const(buf, 16777216)
+	buf.WriteByte(0x4f) // i32.ge_u
+	buf.WriteByte(0x04) // if
+	buf.WriteByte(valTypeVoid)
+	ctx.emitAllocHeapDyn(buf, newCap, newBuf)
+	buf.WriteByte(0x05) // else
+	ctx.emitAllocDyn(buf, newCap, newBuf)
+	buf.WriteByte(0x0b) // end
 
 	copyIdx := ctx.allocLocal(valTypeI32)
 	emitI32Const(buf, 0)

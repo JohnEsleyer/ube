@@ -196,22 +196,54 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 			writeUleb128(buf, uint32(offset))
 		} else if idx, ok := s.LHS.(*IndexExpr); ok {
 			addrLocal := ctx.allocLocal(valTypeI32)
-			if err := ctx.compileExpr(buf, idx.Target); err != nil {
-				return err
-			}
+			idxLocal := ctx.allocLocal(valTypeI32)
 			width := int32(4)
 			storeOp := byte(0x36)
 			align := uint32(2)
+
 			if st, isSlice := idx.TargetType.(SliceType); isSlice {
-				buf.WriteByte(0x28)
-				writeUleb128(buf, 2)
-				writeUleb128(buf, 0)
 				width, _, storeOp, align = sliceElemInfo(st.Elem)
+				targetLocal := ctx.allocLocal(valTypeI32)
+				if err := ctx.compileExpr(buf, idx.Target); err != nil {
+					return err
+				}
+				emitRawSetLocal(buf, targetLocal)
+
+				lenLocal := ctx.allocLocal(valTypeI32)
+				emitRawGetLocal(buf, targetLocal)
+				emitI32Load(buf, 4, 2)
+				emitRawSetLocal(buf, lenLocal)
+
+				if err := ctx.compileExpr(buf, idx.Index); err != nil {
+					return err
+				}
+				emitRawSetLocal(buf, idxLocal)
+				ctx.emitBoundsCheck(buf, idxLocal, lenLocal)
+
+				emitRawGetLocal(buf, targetLocal)
+				emitI32Load(buf, 0, 2)
+				emitRawGetLocal(buf, idxLocal)
 			} else if at, isArr := idx.TargetType.(ArrayType); isArr {
 				width, _, storeOp, align = sliceElemInfo(at.Elem)
-			}
-			if err := ctx.compileExpr(buf, idx.Index); err != nil {
-				return err
+				targetLocal := ctx.allocLocal(valTypeI32)
+				if err := ctx.compileExpr(buf, idx.Target); err != nil {
+					return err
+				}
+				emitRawSetLocal(buf, targetLocal)
+				if err := ctx.compileExpr(buf, idx.Index); err != nil {
+					return err
+				}
+				emitRawSetLocal(buf, idxLocal)
+				ctx.emitConstantBoundsCheck(buf, idxLocal, int32(at.Size))
+				emitRawGetLocal(buf, targetLocal)
+				emitRawGetLocal(buf, idxLocal)
+			} else {
+				if err := ctx.compileExpr(buf, idx.Target); err != nil {
+					return err
+				}
+				if err := ctx.compileExpr(buf, idx.Index); err != nil {
+					return err
+				}
 			}
 			if width != 1 {
 				buf.WriteByte(0x41)
@@ -281,12 +313,21 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 			ctx.emitSetLocal(retLocal)
 			ctx.ir.FlushToBuffer(buf)
 
+			if len(ctx.arenaUnwindLocals) > 0 {
+				emitRawGetLocal(buf, ctx.arenaUnwindLocals[0])
+				emitRawSetGlobal(buf, 0)
+			}
+
 			ctx.emitAllDefers(buf)
 
 			ctx.emitGetLocal(retLocal)
 			ctx.ir.FlushToBuffer(buf)
 		} else {
 			ctx.emitAllDefers(buf)
+		}
+		if len(ctx.arenaUnwindLocals) > 0 {
+			emitRawGetLocal(buf, ctx.arenaUnwindLocals[0])
+			emitRawSetGlobal(buf, 0)
 		}
 		ctx.emitReturn()
 		ctx.ir.FlushToBuffer(buf)
@@ -404,6 +445,7 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 		ctx.ir.FlushToBuffer(buf)
 		ctx.emitSetLocal(savedLocal)
 		ctx.ir.FlushToBuffer(buf)
+		ctx.arenaUnwindLocals = append(ctx.arenaUnwindLocals, savedLocal)
 
 		var scopeID int32
 		prevScope := ctx.currentScopeID
@@ -418,6 +460,8 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 		if err := ctx.compileBlock(buf, s.Body); err != nil {
 			return err
 		}
+
+		ctx.arenaUnwindLocals = ctx.arenaUnwindLocals[:len(ctx.arenaUnwindLocals)-1]
 
 		if ctx.emitter.memTrace {
 			emitI32Const(buf, scopeID)

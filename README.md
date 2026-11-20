@@ -678,6 +678,10 @@ fn main() {
 
 Note the flat invariant: `Packet` here contains only `i32` fields, so it is legal to send through `Chan[Packet]`. A struct holding a `string` would be rejected at compile time. That restriction is what removes locks and data races from the language rather than merely discouraging them.
 
+> [!NOTE]
+> **Single-Threaded Task Execution (`spawn` Model)**:
+> In the current WebAssembly MVP / WASI 0.2 runtime target, `spawn` executes tasks cooperatively and synchronously on the single main execution thread (non-preemptive). Task arguments adhere to the flat-value rule combined with `Chan[T]` buffers so that code remains strictly data-race free and ready for multi-threaded WebAssembly threads when standard shared memory / threads runtimes are enabled.
+
 ---
 
 ### 12. Generics & Trait Bounds
