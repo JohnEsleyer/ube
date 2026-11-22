@@ -220,8 +220,14 @@ type canonOptsSpec struct {
 var witLowerOpts = map[string]canonOptsSpec{
 	"ube:graphics/window@0.2.0#create-window":                                         {utf8: true, memory: true},
 	"ube:graphics/gpu@0.2.0#setup":                                                    {},
-	"ube:graphics/gpu@0.2.0#set-vertices":                                             {memory: true},
+	"ube:graphics/gpu@0.2.0#set-vertices":                                             {memory: true, realloc: true},
 	"ube:graphics/gpu@0.2.0#draw-frame":                                               {},
+	"ube:graphics/gpu3d@0.2.0#upload-mesh":                                            {memory: true, realloc: true},
+	"ube:graphics/gpu3d@0.2.0#destroy-mesh":                                           {},
+	"ube:graphics/gpu3d@0.2.0#set-camera":                                             {memory: true, realloc: true},
+	"ube:graphics/gpu3d@0.2.0#set-directional-light":                                  {memory: true, realloc: true},
+	"ube:graphics/gpu3d@0.2.0#draw-instances":                                         {memory: true, realloc: true},
+	"ube:graphics/gpu3d@0.2.0#draw-frame":                                             {},
 	"ube:graphics/input@0.2.0#is-key-down":                                            {},
 	"ube:graphics/input@0.2.0#is-mouse-down":                                          {},
 	"ube:graphics/input@0.2.0#mouse-x":                                                {},
@@ -1288,6 +1294,82 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 		compFuncs["ube:graphics/gpu@0.2.0#setup"] = cb.aliasCompFunc(iIdx, "setup")
 		compFuncs["ube:graphics/gpu@0.2.0#set-vertices"] = cb.aliasCompFunc(iIdx, "set-vertices")
 		compFuncs["ube:graphics/gpu@0.2.0#draw-frame"] = cb.aliasCompFunc(iIdx, "draw-frame")
+	}
+
+	if neededMod["ube:graphics/gpu3d@0.2.0"] {
+		var ib instTypeBuilder
+		listF32T := ib.addDefType([]byte{0x70, compValF32})
+		listU32T := ib.addDefType([]byte{0x70, compValU32})
+
+		// upload-mesh: func(vertices: list<f32>, indices: list<u32>) -> u32
+		uploadMeshFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"vertices", listF32T},
+			{"indices", listU32T},
+		}, true, uint32(compValU32)))
+		ib.exportFunc("upload-mesh", uploadMeshFnT)
+
+		// destroy-mesh: func(id: u32)
+		destroyMeshFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"id", uint32(compValU32)},
+		}, false, 0))
+		ib.exportFunc("destroy-mesh", destroyMeshFnT)
+
+		// set-camera: func(view-proj: list<f32>, eye-pos: list<f32>)
+		setCameraFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"view-proj", listF32T},
+			{"eye-pos", listF32T},
+		}, false, 0))
+		ib.exportFunc("set-camera", setCameraFnT)
+
+		// set-directional-light: func(dir: list<f32>, color: list<f32>, intensity: f32)
+		setLightFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"dir", listF32T},
+			{"color", listF32T},
+			{"intensity", uint32(compValF32)},
+		}, false, 0))
+		ib.exportFunc("set-directional-light", setLightFnT)
+
+		// draw-instances: func(mesh: u32, instance-data: list<f32>)
+		drawInstancesFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"mesh", uint32(compValU32)},
+			{"instance-data", listF32T},
+		}, false, 0))
+		ib.exportFunc("draw-instances", drawInstancesFnT)
+
+		// draw-frame: func(clear-r: f64, clear-g: f64, clear-b: f64)
+		drawFrameFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"clear-r", uint32(compValF64)},
+			{"clear-g", uint32(compValF64)},
+			{"clear-b", uint32(compValF64)},
+		}, false, 0))
+		ib.exportFunc("draw-frame", drawFrameFnT)
+
+		tIdx := cb.emitType(ib.encode())
+		iIdx := cb.emitImportInstance("ube:graphics/gpu3d@0.2.0", tIdx)
+		compFuncs["ube:graphics/gpu3d@0.2.0#upload-mesh"] = cb.aliasCompFunc(iIdx, "upload-mesh")
+		compFuncs["ube:graphics/gpu3d@0.2.0#destroy-mesh"] = cb.aliasCompFunc(iIdx, "destroy-mesh")
+		compFuncs["ube:graphics/gpu3d@0.2.0#set-camera"] = cb.aliasCompFunc(iIdx, "set-camera")
+		compFuncs["ube:graphics/gpu3d@0.2.0#set-directional-light"] = cb.aliasCompFunc(iIdx, "set-directional-light")
+		compFuncs["ube:graphics/gpu3d@0.2.0#draw-instances"] = cb.aliasCompFunc(iIdx, "draw-instances")
+		compFuncs["ube:graphics/gpu3d@0.2.0#draw-frame"] = cb.aliasCompFunc(iIdx, "draw-frame")
 	}
 
 	if neededMod["ube:graphics/input@0.2.0"] {
