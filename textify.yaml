@@ -177,10 +177,13 @@ dirs:
   # Groot Engine
   _groot:
     enabled: true
+    exclude:
+      - /legacy
     group: others
     extensions:
       - gos
       - rs
       - mod
       - ron
+      - ube
 

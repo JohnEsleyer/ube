@@ -228,6 +228,8 @@ var witLowerOpts = map[string]canonOptsSpec{
 	"ube:graphics/gpu3d@0.2.0#set-directional-light":                                  {memory: true, realloc: true},
 	"ube:graphics/gpu3d@0.2.0#draw-instances":                                         {memory: true, realloc: true},
 	"ube:graphics/gpu3d@0.2.0#draw-frame":                                             {},
+	"ube:graphics/manifest@0.2.0#manifest-width":                                      {},
+	"ube:graphics/manifest@0.2.0#manifest-height":                                     {},
 	"ube:graphics/input@0.2.0#is-key-down":                                            {},
 	"ube:graphics/input@0.2.0#is-mouse-down":                                          {},
 	"ube:graphics/input@0.2.0#mouse-x":                                                {},
@@ -1370,6 +1372,18 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 		compFuncs["ube:graphics/gpu3d@0.2.0#set-directional-light"] = cb.aliasCompFunc(iIdx, "set-directional-light")
 		compFuncs["ube:graphics/gpu3d@0.2.0#draw-instances"] = cb.aliasCompFunc(iIdx, "draw-instances")
 		compFuncs["ube:graphics/gpu3d@0.2.0#draw-frame"] = cb.aliasCompFunc(iIdx, "draw-frame")
+	}
+
+	if neededMod["ube:graphics/manifest@0.2.0"] {
+		var ib instTypeBuilder
+		dimFnT := ib.addDefType(encodeFuncType(nil, true, uint32(compValU32)))
+		ib.exportFunc("manifest-width", dimFnT)
+		ib.exportFunc("manifest-height", dimFnT)
+
+		tIdx := cb.emitType(ib.encode())
+		iIdx := cb.emitImportInstance("ube:graphics/manifest@0.2.0", tIdx)
+		compFuncs["ube:graphics/manifest@0.2.0#manifest-width"] = cb.aliasCompFunc(iIdx, "manifest-width")
+		compFuncs["ube:graphics/manifest@0.2.0#manifest-height"] = cb.aliasCompFunc(iIdx, "manifest-height")
 	}
 
 	if neededMod["ube:graphics/input@0.2.0"] {

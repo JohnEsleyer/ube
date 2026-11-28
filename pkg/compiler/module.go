@@ -387,6 +387,21 @@ func (m *ModuleLoader) resolveAndLoadImport(imp *ImportDecl, fromDir string) (st
 		return pkgName, nil
 	}
 
+	// groot/* imports — resolved from the _groot/pkgs directory (Phase 1).
+	if grootKey, ok := isGrootImport(imp.Path); ok {
+		pkgName, err := m.loadGrootPackage(grootKey, fromDir)
+		if err != nil {
+			return "", err
+		}
+		if pkgName == "main" {
+			return "", fmt.Errorf("cannot import %q: package main is not importable", imp.Path)
+		}
+		if err := m.registerImportAlias(imp, pkgName); err != nil {
+			return "", err
+		}
+		return pkgName, nil
+	}
+
 	if strings.HasSuffix(imp.Path, ".ube") {
 		return "", fmt.Errorf("import %q targets a file; imports must name package directories, not .ube files", imp.Path)
 	}
@@ -451,6 +466,94 @@ func isStdImport(p string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimPrefix(p, "std/"), true
+}
+
+// grootPkgRoot holds the absolute path of the _groot/pkgs directory.
+// It is set by the groot CLI via the GROOT_PKG_ROOT environment variable
+// (injected at start/build time), or discovered at load time by walking up
+// from the entry directory looking for a _groot/pkgs sibling.
+var grootPkgRoot string
+
+func init() {
+	if v := os.Getenv("GROOT_PKG_ROOT"); v != "" {
+		grootPkgRoot = v
+	}
+}
+
+// SetGrootPkgRoot allows the CLI or tests to set the root programmatically.
+func SetGrootPkgRoot(root string) {
+	grootPkgRoot = root
+}
+
+// isGrootImport returns the sub-package key when the import path starts with
+// "groot/", e.g. "groot/app" → ("app", true).
+func isGrootImport(p string) (string, bool) {
+	if !strings.HasPrefix(p, "groot/") || strings.HasSuffix(p, ".ube") {
+		return "", false
+	}
+	return strings.TrimPrefix(p, "groot/"), true
+}
+
+// resolveGrootPkgRoot returns the _groot/pkgs directory, either from the
+// environment variable or by walking up the directory tree.
+func resolveGrootPkgRoot(entryDir string) string {
+	if grootPkgRoot != "" {
+		return grootPkgRoot
+	}
+	curr := entryDir
+	for {
+		candidate := filepath.Join(curr, "_groot", "pkgs")
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			grootPkgRoot = candidate
+			return candidate
+		}
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			break
+		}
+		curr = parent
+	}
+	return ""
+}
+
+// loadGrootPackage loads a groot/* package from the _groot/pkgs directory.
+// The key is the sub-path after "groot/", e.g. "app", "color", "math".
+func (m *ModuleLoader) loadGrootPackage(key string, fromDir string) (string, error) {
+	cacheKey := "groot:" + key
+	if m.visitingDirs[cacheKey] {
+		return "", fmt.Errorf("cyclic groot package import detected: groot/%s", key)
+	}
+	if name, ok := m.dirPackages[cacheKey]; ok {
+		return name, nil
+	}
+	m.visitingDirs[cacheKey] = true
+	defer delete(m.visitingDirs, cacheKey)
+
+	pkgsRoot := resolveGrootPkgRoot(fromDir)
+	if pkgsRoot == "" {
+		pkgsRoot = resolveGrootPkgRoot(m.entryDir)
+	}
+	if pkgsRoot == "" {
+		return "", fmt.Errorf(
+			"cannot import \"groot/%s\": could not find _groot/pkgs directory.\n"+
+				"Set GROOT_PKG_ROOT=/path/to/_groot/pkgs or run from inside a Groot workspace",
+			key,
+		)
+	}
+
+	targetDir := filepath.Join(pkgsRoot, "groot", filepath.FromSlash(key))
+	info, statErr := os.Stat(targetDir)
+	if statErr != nil || !info.IsDir() {
+		return "", fmt.Errorf("cannot find groot package %q (looked for directory %s)", "groot/"+key, targetDir)
+	}
+
+	pkgName, err := m.loadPackageDir(targetDir, false, false)
+	if err != nil {
+		return "", err
+	}
+
+	m.dirPackages[cacheKey] = pkgName
+	return pkgName, nil
 }
 
 func validStdKey(key string) bool {
