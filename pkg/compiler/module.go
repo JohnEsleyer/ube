@@ -7,7 +7,16 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/JohnEsleyer/ube/pkg/modcache"
 )
+
+// ModuleManifest holds parsed information from a ube.mod file.
+type ModuleManifest struct {
+	Module  string
+	Require map[string]string
+	Replace map[string]string
+}
 
 // ModuleLoader implements Ube's Go-style package model:
 //
@@ -28,6 +37,7 @@ type ModuleLoader struct {
 	moduleRoot    string
 	moduleName    string
 	moduleReqs    map[string]string
+	moduleRepls   map[string]string
 
 	// FileReadOverlay, when set, is consulted before the filesystem. The LSP
 	// uses it to feed unsaved buffer contents across open tabs so that
@@ -49,38 +59,93 @@ func NewModuleLoader() *ModuleLoader {
 		visitingDirs:  map[string]bool{},
 		dirPackages:   map[string]string{},
 		moduleAliases: map[string]string{},
+		moduleReqs:    map[string]string{},
+		moduleRepls:   map[string]string{},
 	}
 }
 
-func parseUbeMod(content string) (string, map[string]string) {
-	name := ""
-	reqs := make(map[string]string)
+// ParseUbeMod parses ube.mod file contents into a ModuleManifest.
+func ParseUbeMod(content string) ModuleManifest {
+	manifest := ModuleManifest{
+		Require: make(map[string]string),
+		Replace: make(map[string]string),
+	}
 	inRequire := false
+	inReplace := false
+
 	for _, line := range strings.Split(content, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
+		if trimmed == "" {
+			continue
+		}
 		if strings.HasPrefix(trimmed, "module ") {
-			name = strings.TrimSpace(strings.TrimPrefix(trimmed, "module "))
+			manifest.Module = strings.TrimSpace(strings.TrimPrefix(trimmed, "module "))
 			continue
 		}
 		if trimmed == "require (" {
 			inRequire = true
+			inReplace = false
 			continue
 		}
+		if trimmed == "replace (" {
+			inReplace = true
+			inRequire = false
+			continue
+		}
+		if trimmed == ")" {
+			inRequire = false
+			inReplace = false
+			continue
+		}
+
 		if inRequire {
-			if trimmed == ")" {
-				inRequire = false
-				continue
-			}
 			parts := strings.Fields(trimmed)
 			if len(parts) >= 2 {
-				reqs[parts[0]] = parts[1]
+				manifest.Require[parts[0]] = parts[1]
 			}
+			continue
+		}
+
+		if inReplace {
+			// e.g. github.com/user/pkg => ../local/path
+			if strings.Contains(trimmed, "=>") {
+				parts := strings.SplitN(trimmed, "=>", 2)
+				from := strings.TrimSpace(parts[0])
+				to := strings.TrimSpace(parts[1])
+				if from != "" && to != "" {
+					manifest.Replace[from] = to
+				}
+			}
+			continue
+		}
+
+		// Single-line require: require foo v1.0.0
+		if strings.HasPrefix(trimmed, "require ") {
+			parts := strings.Fields(strings.TrimPrefix(trimmed, "require "))
+			if len(parts) >= 2 {
+				manifest.Require[parts[0]] = parts[1]
+			}
+			continue
+		}
+
+		// Single-line replace: replace foo => bar
+		if strings.HasPrefix(trimmed, "replace ") {
+			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "replace "))
+			if strings.Contains(rest, "=>") {
+				parts := strings.SplitN(rest, "=>", 2)
+				from := strings.TrimSpace(parts[0])
+				to := strings.TrimSpace(parts[1])
+				if from != "" && to != "" {
+					manifest.Replace[from] = to
+				}
+			}
+			continue
 		}
 	}
-	return name, reqs
+	return manifest
 }
 
 func (m *ModuleLoader) reset(entryDir string) {
@@ -92,13 +157,17 @@ func (m *ModuleLoader) reset(entryDir string) {
 	m.moduleRoot = ""
 	m.moduleName = ""
 	m.moduleReqs = make(map[string]string)
+	m.moduleRepls = make(map[string]string)
 
 	curr := entryDir
 	for {
 		modFile := filepath.Join(curr, "ube.mod")
 		if data, err := m.readFile(modFile); err == nil {
 			m.moduleRoot = curr
-			m.moduleName, m.moduleReqs = parseUbeMod(string(data))
+			manifest := ParseUbeMod(string(data))
+			m.moduleName = manifest.Module
+			m.moduleReqs = manifest.Require
+			m.moduleRepls = manifest.Replace
 			break
 		}
 		parent := filepath.Dir(curr)
@@ -387,45 +456,88 @@ func (m *ModuleLoader) resolveAndLoadImport(imp *ImportDecl, fromDir string) (st
 		return pkgName, nil
 	}
 
-	// groot/* imports — resolved from the _groot/pkgs directory (Phase 1).
-	if grootKey, ok := isGrootImport(imp.Path); ok {
-		pkgName, err := m.loadGrootPackage(grootKey, fromDir)
-		if err != nil {
-			return "", err
-		}
-		if pkgName == "main" {
-			return "", fmt.Errorf("cannot import %q: package main is not importable", imp.Path)
-		}
-		if err := m.registerImportAlias(imp, pkgName); err != nil {
-			return "", err
-		}
-		return pkgName, nil
-	}
-
 	if strings.HasSuffix(imp.Path, ".ube") {
 		return "", fmt.Errorf("import %q targets a file; imports must name package directories, not .ube files", imp.Path)
 	}
 
-	targetDir := imp.Path
+	var targetDir string
 
-	// Module-root and vendoring resolution:
-	if m.moduleName != "" && m.moduleRoot != "" {
+	// 1. Check if relative import (starts with . or ..)
+	if strings.HasPrefix(imp.Path, "./") || strings.HasPrefix(imp.Path, "../") {
+		targetDir = filepath.Join(fromDir, imp.Path)
+	} else if m.moduleName != "" && (imp.Path == m.moduleName || strings.HasPrefix(imp.Path, m.moduleName+"/")) {
+		// 2. Matches current root module
 		if imp.Path == m.moduleName {
 			targetDir = m.moduleRoot
-		} else if strings.HasPrefix(imp.Path, m.moduleName+"/") {
+		} else {
 			rel := strings.TrimPrefix(imp.Path, m.moduleName+"/")
 			targetDir = filepath.Join(m.moduleRoot, filepath.FromSlash(rel))
-		} else {
-			vendorCandidate := filepath.Join(m.moduleRoot, "vendor", filepath.FromSlash(imp.Path))
-			if info, err := os.Stat(vendorCandidate); err == nil && info.IsDir() {
-				targetDir = vendorCandidate
+		}
+	} else {
+		// 3. Check replace directives first
+		matchedReplace := false
+		for replPrefix, replTarget := range m.moduleRepls {
+			if imp.Path == replPrefix || strings.HasPrefix(imp.Path, replPrefix+"/") {
+				subPath := strings.TrimPrefix(imp.Path, replPrefix)
+				subPath = strings.TrimPrefix(subPath, "/")
+
+				var base string
+				if filepath.IsAbs(replTarget) {
+					base = replTarget
+				} else if m.moduleRoot != "" {
+					base = filepath.Join(m.moduleRoot, replTarget)
+				} else {
+					base = filepath.Join(fromDir, replTarget)
+				}
+				if subPath != "" {
+					targetDir = filepath.Join(base, filepath.FromSlash(subPath))
+				} else {
+					targetDir = base
+				}
+				matchedReplace = true
+				break
+			}
+		}
+
+		if !matchedReplace {
+			// 4. Check require directives for remote/cached dependencies
+			matchedRequire := false
+			for reqMod, reqVer := range m.moduleReqs {
+				if imp.Path == reqMod || strings.HasPrefix(imp.Path, reqMod+"/") {
+					subPath := strings.TrimPrefix(imp.Path, reqMod)
+					subPath = strings.TrimPrefix(subPath, "/")
+
+					modDir, err := modcache.ResolveModule(reqMod, reqVer)
+					if err != nil {
+						return "", fmt.Errorf("resolving module %s@%s: %w", reqMod, reqVer, err)
+					}
+					if subPath != "" {
+						targetDir = filepath.Join(modDir, filepath.FromSlash(subPath))
+					} else {
+						targetDir = modDir
+					}
+					matchedRequire = true
+					break
+				}
+			}
+
+			if !matchedRequire {
+				// 5. Vendor directory check
+				if m.moduleRoot != "" {
+					vendorCandidate := filepath.Join(m.moduleRoot, "vendor", filepath.FromSlash(imp.Path))
+					if info, err := os.Stat(vendorCandidate); err == nil && info.IsDir() {
+						targetDir = vendorCandidate
+					}
+				}
+
+				// 6. Fallback relative to fromDir (for legacy or unqualified local imports)
+				if targetDir == "" {
+					targetDir = filepath.Join(fromDir, imp.Path)
+				}
 			}
 		}
 	}
 
-	if !filepath.IsAbs(targetDir) {
-		targetDir = filepath.Join(fromDir, targetDir)
-	}
 	targetDir = filepath.Clean(targetDir)
 
 	info, statErr := os.Stat(targetDir)
@@ -466,94 +578,6 @@ func isStdImport(p string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimPrefix(p, "std/"), true
-}
-
-// grootPkgRoot holds the absolute path of the _groot/pkgs directory.
-// It is set by the groot CLI via the GROOT_PKG_ROOT environment variable
-// (injected at start/build time), or discovered at load time by walking up
-// from the entry directory looking for a _groot/pkgs sibling.
-var grootPkgRoot string
-
-func init() {
-	if v := os.Getenv("GROOT_PKG_ROOT"); v != "" {
-		grootPkgRoot = v
-	}
-}
-
-// SetGrootPkgRoot allows the CLI or tests to set the root programmatically.
-func SetGrootPkgRoot(root string) {
-	grootPkgRoot = root
-}
-
-// isGrootImport returns the sub-package key when the import path starts with
-// "groot/", e.g. "groot/app" → ("app", true).
-func isGrootImport(p string) (string, bool) {
-	if !strings.HasPrefix(p, "groot/") || strings.HasSuffix(p, ".ube") {
-		return "", false
-	}
-	return strings.TrimPrefix(p, "groot/"), true
-}
-
-// resolveGrootPkgRoot returns the _groot/pkgs directory, either from the
-// environment variable or by walking up the directory tree.
-func resolveGrootPkgRoot(entryDir string) string {
-	if grootPkgRoot != "" {
-		return grootPkgRoot
-	}
-	curr := entryDir
-	for {
-		candidate := filepath.Join(curr, "_groot", "pkgs")
-		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
-			grootPkgRoot = candidate
-			return candidate
-		}
-		parent := filepath.Dir(curr)
-		if parent == curr {
-			break
-		}
-		curr = parent
-	}
-	return ""
-}
-
-// loadGrootPackage loads a groot/* package from the _groot/pkgs directory.
-// The key is the sub-path after "groot/", e.g. "app", "color", "math".
-func (m *ModuleLoader) loadGrootPackage(key string, fromDir string) (string, error) {
-	cacheKey := "groot:" + key
-	if m.visitingDirs[cacheKey] {
-		return "", fmt.Errorf("cyclic groot package import detected: groot/%s", key)
-	}
-	if name, ok := m.dirPackages[cacheKey]; ok {
-		return name, nil
-	}
-	m.visitingDirs[cacheKey] = true
-	defer delete(m.visitingDirs, cacheKey)
-
-	pkgsRoot := resolveGrootPkgRoot(fromDir)
-	if pkgsRoot == "" {
-		pkgsRoot = resolveGrootPkgRoot(m.entryDir)
-	}
-	if pkgsRoot == "" {
-		return "", fmt.Errorf(
-			"cannot import \"groot/%s\": could not find _groot/pkgs directory.\n"+
-				"Set GROOT_PKG_ROOT=/path/to/_groot/pkgs or run from inside a Groot workspace",
-			key,
-		)
-	}
-
-	targetDir := filepath.Join(pkgsRoot, "groot", filepath.FromSlash(key))
-	info, statErr := os.Stat(targetDir)
-	if statErr != nil || !info.IsDir() {
-		return "", fmt.Errorf("cannot find groot package %q (looked for directory %s)", "groot/"+key, targetDir)
-	}
-
-	pkgName, err := m.loadPackageDir(targetDir, false, false)
-	if err != nil {
-		return "", err
-	}
-
-	m.dirPackages[cacheKey] = pkgName
-	return pkgName, nil
 }
 
 func validStdKey(key string) bool {

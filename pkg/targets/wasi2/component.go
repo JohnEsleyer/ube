@@ -234,6 +234,12 @@ var witLowerOpts = map[string]canonOptsSpec{
 	"ube:graphics/input@0.2.0#is-mouse-down":                                          {},
 	"ube:graphics/input@0.2.0#mouse-x":                                                {},
 	"ube:graphics/input@0.2.0#mouse-y":                                                {},
+	"ube:graphics/input@0.2.0#get-input-snapshot":                                     {memory: true, realloc: true},
+	"ube:graphics/trace@0.2.0#log":                                                    {utf8: true, memory: true},
+	"ube:graphics/trace@0.2.0#span-begin":                                             {utf8: true, memory: true},
+	"ube:graphics/trace@0.2.0#span-end":                                               {},
+	"ube:graphics/trace@0.2.0#metric-u32":                                             {utf8: true, memory: true},
+	"ube:graphics/trace@0.2.0#delta-time":                                             {},
 	"wasi:cli/stdout@0.2.0#get-stdout":                                                {},
 	"wasi:cli/stderr@0.2.0#get-stderr":                                                {},
 	"wasi:cli/stdin@0.2.0#get-stdin":                                                  {},
@@ -851,9 +857,6 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 	neededMod := map[string]bool{}
 
 	for _, imp := range parsed.imports {
-		if strings.HasPrefix(imp.module, "ube_trace") {
-			continue
-		}
 		if !strings.HasPrefix(imp.module, "wasi:") && !strings.HasPrefix(imp.module, "ube:") {
 			return nil, fmt.Errorf("wasi2: cannot package non-WASI/non-Ube core import %s.%s into a WASI 0.2 component", imp.module, imp.name)
 		}
@@ -1404,12 +1407,66 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 		ib.exportFunc("mouse-x", coordFnT)
 		ib.exportFunc("mouse-y", coordFnT)
 
+		// get-input-snapshot: func() -> list<u8>
+		listU8T := ib.addDefType([]byte{0x70, compValU8})
+		snapshotFnT := ib.addDefType(encodeFuncType(nil, true, listU8T))
+		ib.exportFunc("get-input-snapshot", snapshotFnT)
+
 		tIdx := cb.emitType(ib.encode())
 		iIdx := cb.emitImportInstance("ube:graphics/input@0.2.0", tIdx)
 		compFuncs["ube:graphics/input@0.2.0#is-key-down"] = cb.aliasCompFunc(iIdx, "is-key-down")
 		compFuncs["ube:graphics/input@0.2.0#is-mouse-down"] = cb.aliasCompFunc(iIdx, "is-mouse-down")
 		compFuncs["ube:graphics/input@0.2.0#mouse-x"] = cb.aliasCompFunc(iIdx, "mouse-x")
 		compFuncs["ube:graphics/input@0.2.0#mouse-y"] = cb.aliasCompFunc(iIdx, "mouse-y")
+		compFuncs["ube:graphics/input@0.2.0#get-input-snapshot"] = cb.aliasCompFunc(iIdx, "get-input-snapshot")
+	}
+
+	if neededMod["ube:graphics/trace@0.2.0"] {
+		var ib instTypeBuilder
+
+		// log: func(level: u8, tag: string, msg: string)
+		logFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"level", uint32(compValU8)},
+			{"tag", uint32(compValString)},
+			{"msg", uint32(compValString)},
+		}, false, 0))
+		ib.exportFunc("log", logFnT)
+
+		// span-begin: func(name: string)
+		spanBeginFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{{"name", uint32(compValString)}}, false, 0))
+		ib.exportFunc("span-begin", spanBeginFnT)
+
+		// span-end: func()
+		spanEndFnT := ib.addDefType(encodeFuncType(nil, false, 0))
+		ib.exportFunc("span-end", spanEndFnT)
+
+		// metric-u32: func(name: string, value: u32)
+		metricFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"name", uint32(compValString)},
+			{"value", uint32(compValU32)},
+		}, false, 0))
+		ib.exportFunc("metric-u32", metricFnT)
+
+		// delta-time: func() -> f32
+		dtFnT := ib.addDefType(encodeFuncType(nil, true, uint32(compValF32)))
+		ib.exportFunc("delta-time", dtFnT)
+
+		tIdx := cb.emitType(ib.encode())
+		iIdx := cb.emitImportInstance("ube:graphics/trace@0.2.0", tIdx)
+		compFuncs["ube:graphics/trace@0.2.0#log"] = cb.aliasCompFunc(iIdx, "log")
+		compFuncs["ube:graphics/trace@0.2.0#span-begin"] = cb.aliasCompFunc(iIdx, "span-begin")
+		compFuncs["ube:graphics/trace@0.2.0#span-end"] = cb.aliasCompFunc(iIdx, "span-end")
+		compFuncs["ube:graphics/trace@0.2.0#metric-u32"] = cb.aliasCompFunc(iIdx, "metric-u32")
+		compFuncs["ube:graphics/trace@0.2.0#delta-time"] = cb.aliasCompFunc(iIdx, "delta-time")
 	}
 
 	// Emit canon resource.drop for any imported [resource-drop]* functions.

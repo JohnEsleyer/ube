@@ -96,6 +96,10 @@ func execute(args []string) error {
 
 	case "sig", "signatures":
 		return runSig(args[1:])
+	case "get":
+		return runGet(args[1:])
+	case "mod":
+		return runMod(args[1:])
 
 	default:
 		if strings.HasSuffix(args[0], ".ube") {
