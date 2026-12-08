@@ -99,6 +99,7 @@ type wasmEmitter struct {
 	fnIndices     map[string]uint32
 	methodIndices map[string]uint32
 	fnReturns     map[string]UbeType
+	externReturns map[string]UbeType
 	hostLayer     HostLayer
 	abiLayer      AbiLayer
 	structs       map[string]structMeta
@@ -122,6 +123,7 @@ func newWasmEmitter() *wasmEmitter {
 		fnIndices:     make(map[string]uint32),
 		methodIndices: make(map[string]uint32),
 		fnReturns:     make(map[string]UbeType),
+		externReturns: make(map[string]UbeType),
 		structs:       make(map[string]structMeta),
 		structFields:  make(map[string][]FieldDecl),
 		enums:         make(map[string][]VariantDecl),
@@ -274,7 +276,21 @@ func (e *wasmEmitter) compile(prog *Program) ([]byte, error) {
 				params = append(params, wasmTypeOrDefault(p.Type))
 			}
 			var results []byte
-			if ext.RetType != nil && ext.RetType.String() != "void" {
+			// Canonical ABI indirect-return convention: functions returning a
+			// list or string produce a (ptr, len) pair, which exceeds the
+			// single-flat-result limit. The caller passes a return-pointer as
+			// an extra trailing parameter and reads the pair from that header.
+			indirectReturn := false
+			if ext.RetType != nil && strings.HasPrefix(e.hostLayer.Name(), "wasi2") {
+				switch ext.RetType.(type) {
+				case SliceType, StringType:
+					indirectReturn = true
+				}
+			}
+			if indirectReturn {
+				params = append(params, valTypeI32)
+				e.externReturns[ext.Name] = ext.RetType
+			} else if ext.RetType != nil && ext.RetType.String() != "void" {
 				results = append(results, wasmTypeOrDefault(ext.RetType))
 			}
 			tIdx := e.registerType(params, results)

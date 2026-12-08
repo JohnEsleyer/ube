@@ -757,6 +757,8 @@ fn main() {
 
 All host access is capability-driven and must be declared as a typed `extern fn` import. There is no ambient access to memory, file descriptors, or the environment.
 
+For `--target=wasi2`, extern imports are lowered through the component-model canonical ABI. Host interfaces may use `list`/`string` parameters and returns; Ube emits the `(ptr, len)` pair and, for indirect returns, passes a return-pointer header automatically. This is what lets engine packages such as `platform3d` expose `get-bounds(id) -> []f32` without hand-written ABI glue.
+
 ---
 
 ## Packages, Standard Library & Imports

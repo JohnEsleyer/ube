@@ -172,7 +172,7 @@ func parseCoreModuleImports(coreBytes []byte) (*parsedCoreModule, error) {
 					typeIdx: typeIdx,
 				})
 			}
-		
+
 		case 7: // Export
 			cnt, off, err := readUleb(sec)
 			if err != nil {
@@ -195,7 +195,7 @@ func parseCoreModuleImports(coreBytes []byte) (*parsedCoreModule, error) {
 				off += n
 				out.exports = append(out.exports, coreExport{name: fName, kind: kind, idx: idx})
 			}
-}
+		}
 	}
 	return out, nil
 }
@@ -221,13 +221,23 @@ var witLowerOpts = map[string]canonOptsSpec{
 	"ube:graphics/window@0.2.0#create-window":                                         {utf8: true, memory: true},
 	"ube:graphics/gpu@0.2.0#setup":                                                    {},
 	"ube:graphics/gpu@0.2.0#set-vertices":                                             {memory: true, realloc: true},
+	"ube:graphics/gpu@0.2.0#upload-texture":                                           {memory: true, realloc: true},
+	"ube:graphics/gpu@0.2.0#bind-texture":                                             {},
 	"ube:graphics/gpu@0.2.0#draw-frame":                                               {},
 	"ube:graphics/gpu3d@0.2.0#upload-mesh":                                            {memory: true, realloc: true},
 	"ube:graphics/gpu3d@0.2.0#destroy-mesh":                                           {},
 	"ube:graphics/gpu3d@0.2.0#set-camera":                                             {memory: true, realloc: true},
 	"ube:graphics/gpu3d@0.2.0#set-directional-light":                                  {memory: true, realloc: true},
+	"ube:graphics/gpu3d@0.2.0#set-material":                                           {},
 	"ube:graphics/gpu3d@0.2.0#draw-instances":                                         {memory: true, realloc: true},
 	"ube:graphics/gpu3d@0.2.0#draw-frame":                                             {},
+	"ube:graphics/assets3d@0.2.0#load-glb":                                            {utf8: true, memory: true, realloc: true},
+	"ube:graphics/assets3d@0.2.0#unload-model":                                        {},
+	"ube:graphics/assets3d@0.2.0#get-bounds":                                          {memory: true, realloc: true},
+	"ube:graphics/assets3d@0.2.0#draw-model-instances":                                {memory: true, realloc: true},
+	"ube:graphics/assets3d@0.2.0#draw-model-animated":                                 {utf8: true, memory: true, realloc: true},
+	"ube:graphics/assets3d@0.2.0#get-node-matrix":                                     {utf8: true, memory: true, realloc: true},
+	"ube:graphics/assets3d@0.2.0#poll-hot-reload":                                     {},
 	"ube:graphics/manifest@0.2.0#manifest-width":                                      {},
 	"ube:graphics/manifest@0.2.0#manifest-height":                                     {},
 	"ube:graphics/input@0.2.0#is-key-down":                                            {},
@@ -1284,6 +1294,25 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 		}, false, 0))
 		ib.exportFunc("set-vertices", setVerticesFnT)
 
+		listU8T := ib.addDefType([]byte{0x70, compValU8})
+		uploadTextureFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"width", uint32(compValU32)},
+			{"height", uint32(compValU32)},
+			{"rgba", listU8T},
+		}, true, uint32(compValU32)))
+		ib.exportFunc("upload-texture", uploadTextureFnT)
+
+		bindTextureFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"id", uint32(compValU32)},
+		}, false, 0))
+		ib.exportFunc("bind-texture", bindTextureFnT)
+
 		drawFrameFnT := ib.addDefType(encodeFuncType([]struct {
 			name string
 			ty   uint32
@@ -1298,6 +1327,8 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 		iIdx := cb.emitImportInstance("ube:graphics/gpu@0.2.0", tIdx)
 		compFuncs["ube:graphics/gpu@0.2.0#setup"] = cb.aliasCompFunc(iIdx, "setup")
 		compFuncs["ube:graphics/gpu@0.2.0#set-vertices"] = cb.aliasCompFunc(iIdx, "set-vertices")
+		compFuncs["ube:graphics/gpu@0.2.0#upload-texture"] = cb.aliasCompFunc(iIdx, "upload-texture")
+		compFuncs["ube:graphics/gpu@0.2.0#bind-texture"] = cb.aliasCompFunc(iIdx, "bind-texture")
 		compFuncs["ube:graphics/gpu@0.2.0#draw-frame"] = cb.aliasCompFunc(iIdx, "draw-frame")
 	}
 
@@ -1346,6 +1377,18 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 		}, false, 0))
 		ib.exportFunc("set-directional-light", setLightFnT)
 
+		// set-material: func(texture-id: u32, roughness: f32, metallic: f32, double-sided: bool)
+		setMaterialFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"texture-id", uint32(compValU32)},
+			{"roughness", uint32(compValF32)},
+			{"metallic", uint32(compValF32)},
+			{"double-sided", uint32(compValBool)},
+		}, false, 0))
+		ib.exportFunc("set-material", setMaterialFnT)
+
 		// draw-instances: func(mesh: u32, instance-data: list<f32>)
 		drawInstancesFnT := ib.addDefType(encodeFuncType([]struct {
 			name string
@@ -1373,8 +1416,89 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 		compFuncs["ube:graphics/gpu3d@0.2.0#destroy-mesh"] = cb.aliasCompFunc(iIdx, "destroy-mesh")
 		compFuncs["ube:graphics/gpu3d@0.2.0#set-camera"] = cb.aliasCompFunc(iIdx, "set-camera")
 		compFuncs["ube:graphics/gpu3d@0.2.0#set-directional-light"] = cb.aliasCompFunc(iIdx, "set-directional-light")
+		compFuncs["ube:graphics/gpu3d@0.2.0#set-material"] = cb.aliasCompFunc(iIdx, "set-material")
 		compFuncs["ube:graphics/gpu3d@0.2.0#draw-instances"] = cb.aliasCompFunc(iIdx, "draw-instances")
 		compFuncs["ube:graphics/gpu3d@0.2.0#draw-frame"] = cb.aliasCompFunc(iIdx, "draw-frame")
+	}
+
+	if neededMod["ube:graphics/assets3d@0.2.0"] {
+		var ib instTypeBuilder
+		listF32T := ib.addDefType([]byte{0x70, compValF32})
+
+		// load-glb: func(path: string) -> u32
+		loadGlbFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"path", uint32(compValString)},
+		}, true, uint32(compValU32)))
+		ib.exportFunc("load-glb", loadGlbFnT)
+
+		// unload-model: func(id: u32)
+		unloadFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"id", uint32(compValU32)},
+		}, false, 0))
+		ib.exportFunc("unload-model", unloadFnT)
+
+		// get-bounds: func(id: u32) -> list<f32>
+		getBoundsFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"id", uint32(compValU32)},
+		}, true, listF32T))
+		ib.exportFunc("get-bounds", getBoundsFnT)
+
+		// draw-model-instances: func(id: u32, instance-data: list<f32>)
+		drawInstancesFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"id", uint32(compValU32)},
+			{"instance-data", listF32T},
+		}, false, 0))
+		ib.exportFunc("draw-model-instances", drawInstancesFnT)
+
+		// draw-model-animated: func(id: u32, clip-name: string, time-secs: f32, instance-data: list<f32>)
+		drawAnimatedFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"id", uint32(compValU32)},
+			{"clip-name", uint32(compValString)},
+			{"time-secs", uint32(compValF32)},
+			{"instance-data", listF32T},
+		}, false, 0))
+		ib.exportFunc("draw-model-animated", drawAnimatedFnT)
+
+		// get-node-matrix: func(id: u32, node-name: string, clip-name: string, time-secs: f32) -> list<f32>
+		getNodeMatrixFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"id", uint32(compValU32)},
+			{"node-name", uint32(compValString)},
+			{"clip-name", uint32(compValString)},
+			{"time-secs", uint32(compValF32)},
+		}, true, listF32T))
+		ib.exportFunc("get-node-matrix", getNodeMatrixFnT)
+
+		// poll-hot-reload: func() -> bool
+		pollFnT := ib.addDefType(encodeFuncType(nil, true, uint32(compValBool)))
+		ib.exportFunc("poll-hot-reload", pollFnT)
+
+		tIdx := cb.emitType(ib.encode())
+		iIdx := cb.emitImportInstance("ube:graphics/assets3d@0.2.0", tIdx)
+		compFuncs["ube:graphics/assets3d@0.2.0#load-glb"] = cb.aliasCompFunc(iIdx, "load-glb")
+		compFuncs["ube:graphics/assets3d@0.2.0#unload-model"] = cb.aliasCompFunc(iIdx, "unload-model")
+		compFuncs["ube:graphics/assets3d@0.2.0#get-bounds"] = cb.aliasCompFunc(iIdx, "get-bounds")
+		compFuncs["ube:graphics/assets3d@0.2.0#draw-model-instances"] = cb.aliasCompFunc(iIdx, "draw-model-instances")
+		compFuncs["ube:graphics/assets3d@0.2.0#draw-model-animated"] = cb.aliasCompFunc(iIdx, "draw-model-animated")
+		compFuncs["ube:graphics/assets3d@0.2.0#get-node-matrix"] = cb.aliasCompFunc(iIdx, "get-node-matrix")
+		compFuncs["ube:graphics/assets3d@0.2.0#poll-hot-reload"] = cb.aliasCompFunc(iIdx, "poll-hot-reload")
 	}
 
 	if neededMod["ube:graphics/manifest@0.2.0"] {
@@ -1492,7 +1616,7 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 		shimFuncs[i] = cb.aliasCoreFunc(shimInst, fmt.Sprintf("f%d", i))
 	}
 
-		// Build a dummy trace module if ube_trace is imported
+	// Build a dummy trace module if ube_trace is imported
 	hasTrace := false
 	for _, imp := range parsed.imports {
 		if strings.HasPrefix(imp.module, "ube_trace") {
@@ -1523,8 +1647,8 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 				body.Emit(wasm.OpEnd)
 				tMod.Bodies = append(tMod.Bodies, wasm.FunctionBody{Code: body.Bytes})
 				tMod.Exports = append(tMod.Exports, wasm.ExportEntry{
-					Name: imp.name,
-					Kind: wasm.KindFunc,
+					Name:  imp.name,
+					Kind:  wasm.KindFunc,
 					Index: fIdx,
 				})
 				_ = i
@@ -1544,7 +1668,7 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 	for _, item := range lowered {
 		loweredSlotByKey[item.imp.module+"#"+item.imp.name] = item.shimSlot
 	}
-		for _, imp := range parsed.imports {
+	for _, imp := range parsed.imports {
 		key := imp.module + "#" + imp.name
 		if strings.HasPrefix(imp.module, "ube_trace") {
 			fnAlias := cb.aliasCoreFunc(traceInstIdx, imp.name)

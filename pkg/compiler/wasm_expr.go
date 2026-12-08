@@ -2623,6 +2623,24 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 			if !exists {
 				return fmt.Errorf("unknown function %s", name)
 			}
+			if _, indirect := ctx.emitter.externReturns[name]; indirect {
+				// Allocate the (ptr, len) pair header and pass it as the
+				// trailing return-pointer argument; the callee fills it in.
+				hdr := ctx.allocLocal(valTypeI32)
+				ctx.emitAlloc(buf, 8, hdr)
+				for _, arg := range e.Args {
+					if err := ctx.compileExpr(buf, arg); err != nil {
+						return err
+					}
+				}
+				buf.WriteByte(0x20)
+				writeUleb128(buf, hdr)
+				buf.WriteByte(0x10)
+				writeUleb128(buf, fnIdx)
+				buf.WriteByte(0x20)
+				writeUleb128(buf, hdr)
+				return nil
+			}
 			for _, arg := range e.Args {
 				if err := ctx.compileExpr(buf, arg); err != nil {
 					return err

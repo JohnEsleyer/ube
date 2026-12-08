@@ -115,3 +115,5 @@ _external
 
 # Groot game engine (legacy; separate git repository, not tracked here)
 /_groot
+
+prompt.txt
