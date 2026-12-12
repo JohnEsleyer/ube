@@ -116,6 +116,27 @@
       }
     },
     "configurationDefaults": {
+      "editor.semanticHighlighting.enabled": true,
+      "editor.semanticTokenColorCustomizations": {
+        "rules": {
+          "namespace:ube": "#E5C07B",
+          "struct:ube": "#4EC9B0",
+          "enum:ube": "#B8D7A3",
+          "interface:ube": "#A3BE8C",
+          "enumMember:ube": "#4FC1FF",
+          "type.defaultLibrary:ube": "#569CD6",
+          "struct.defaultLibrary:ube": "#4EC9B0",
+          "typeParameter:ube": "#C678DD",
+          "function:ube": "#DCDCAA",
+          "method:ube": "#DCDCAA",
+          "property:ube": "#79C0FF",
+          "parameter:ube": "#FFA657",
+          "variable:ube": "#E2E8F0",
+          "*.modification:ube": {
+            "underline": false
+          }
+        }
+      },
       "[ube]": {
         "editor.tokenColorCustomizations": {
           "[Default Dark+]": {
@@ -146,6 +167,20 @@
               "settings": {
                 "foreground": "#E5A00D",
                 "fontStyle": "bold"
+              }
+            },
+            {
+              "scope": [
+                "keyword.control.ube",
+                "keyword.declaration.ube",
+                "keyword.declaration.struct.ube",
+                "keyword.declaration.enum.ube",
+                "keyword.declaration.trait.ube",
+                "keyword.declaration.function.ube",
+                "storage.modifier.ube"
+              ],
+              "settings": {
+                "fontStyle": ""
               }
             }
           ]

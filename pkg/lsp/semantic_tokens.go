@@ -1,24 +1,23 @@
 package lsp
 
 import (
-	"strings"
 	"unicode/utf16"
 
 	"github.com/JohnEsleyer/ube/pkg/compiler"
 )
 
 var semanticTokenTypes = []string{
-	"namespace",     // 0: imported packages (platform3d, math, color)
-	"type",          // 1: general types
-	"struct",        // 2: struct declarations/usages
-	"enum",          // 3: enum declarations/usages
-	"interface",     // 4: trait declarations/usages
-	"enumMember",    // 5: enum variants (Get, Move, Idle)
-	"function",      // 6: free / package functions (load_model)
-	"method",        // 7: receiver / trait methods (begin_frame, push)
-	"property",      // 8: struct fields (is_running, width)
-	"parameter",     // 9: function/method parameters
-	"variable",      // 10: local variables
+	"namespace",     // 0: packages (platform3d, math, color)
+	"type",          // 1: primitive types (f32, i32, bool)
+	"struct",        // 2: structs (Player, Vec3)
+	"enum",          // 3: enums
+	"interface",     // 4: traits
+	"enumMember",    // 5: enum variants
+	"function",      // 6: free & module functions (load_model, clamp_f32)
+	"method",        // 7: receiver & trait methods
+	"property",      // 8: struct fields & member fields (.x, vy)
+	"parameter",     // 9: function/method parameters (v, lo, hi, rate)
+	"variable",      // 10: local variables (x, pi, two_pi)
 	"typeParameter", // 11: generic type params (T, A, B)
 }
 
@@ -51,7 +50,27 @@ const (
 	semModDefaultLibrary
 )
 
-type semIndex struct {
+type localSym struct {
+	kind  int
+	isMut bool
+}
+
+type blockKind int
+
+const (
+	blockCode blockKind = iota
+	blockStruct
+	blockEnum
+	blockTrait
+	blockMatch
+)
+
+type scopeFrame struct {
+	kind blockKind
+	vars map[string]localSym
+}
+
+type semProgramIndex struct {
 	namespaces   map[string]bool
 	structs      map[string]bool
 	enums        map[string]bool
@@ -60,14 +79,10 @@ type semIndex struct {
 	methods      map[string]bool
 	enumVariants map[string]bool
 	fields       map[string]bool
-	typeParams   map[string]bool
-	mutVars      map[string]bool
-	readonlyVars map[string]bool
-	params       map[string]bool
 }
 
-func newSemIndex() *semIndex {
-	return &semIndex{
+func buildSemProgramIndex(uri, source string) *semProgramIndex {
+	idx := &semProgramIndex{
 		namespaces:   map[string]bool{},
 		structs:      map[string]bool{},
 		enums:        map[string]bool{},
@@ -76,11 +91,48 @@ func newSemIndex() *semIndex {
 		methods:      map[string]bool{},
 		enumVariants: map[string]bool{},
 		fields:       map[string]bool{},
-		typeParams:   map[string]bool{},
-		mutVars:      map[string]bool{},
-		readonlyVars: map[string]bool{},
-		params:       map[string]bool{},
 	}
+	prog, err := getProgram(uri, source)
+	if err != nil || prog == nil {
+		return idx
+	}
+	for alias := range prog.ModuleAliases {
+		idx.namespaces[alias] = true
+	}
+	for _, decl := range prog.Decls {
+		switch d := decl.(type) {
+		case *compiler.ImportDecl:
+			alias := d.Alias
+			if alias == "" {
+				alias = defaultAlias(d.Path)
+			}
+			idx.namespaces[alias] = true
+		case *compiler.StructDecl:
+			idx.structs[shortName(d.Name)] = true
+			for _, f := range d.Fields {
+				idx.fields[f.Name] = true
+			}
+		case *compiler.EnumDecl:
+			idx.enums[shortName(d.Name)] = true
+			for _, v := range d.Variants {
+				idx.enumVariants[v.Name] = true
+			}
+		case *compiler.TraitDecl:
+			idx.traits[shortName(d.Name)] = true
+			for _, m := range d.Methods {
+				idx.methods[m.Name] = true
+			}
+		case *compiler.FnDecl:
+			if d.Receiver != nil {
+				idx.methods[shortName(d.Name)] = true
+			} else {
+				idx.functions[shortName(d.Name)] = true
+			}
+		case *compiler.ExternFnDecl:
+			idx.functions[shortName(d.Name)] = true
+		}
+	}
+	return idx
 }
 
 func SemanticTokensFull(uri, source string) map[string]any {
@@ -88,108 +140,49 @@ func SemanticTokensFull(uri, source string) map[string]any {
 	if err != nil {
 		return map[string]any{"data": []uint32{}}
 	}
+	idx := buildSemProgramIndex(uri, source)
 
-	idx := newSemIndex()
-	if prog, err := getProgram(uri, source); err == nil && prog != nil {
-		for alias := range prog.ModuleAliases {
-			idx.namespaces[alias] = true
-		}
-		for _, decl := range prog.Decls {
-			switch d := decl.(type) {
-			case *compiler.ImportDecl:
-				alias := d.Alias
-				if alias == "" {
-					alias = defaultAlias(d.Path)
-				}
-				idx.namespaces[alias] = true
-			case *compiler.StructDecl:
-				idx.structs[shortName(d.Name)] = true
-				for _, tp := range d.TypeParams {
-					idx.typeParams[tp.Name] = true
-				}
-				for _, f := range d.Fields {
-					idx.fields[f.Name] = true
-				}
-			case *compiler.EnumDecl:
-				idx.enums[shortName(d.Name)] = true
-				for _, v := range d.Variants {
-					idx.enumVariants[v.Name] = true
-				}
-			case *compiler.TraitDecl:
-				idx.traits[shortName(d.Name)] = true
-				for _, m := range d.Methods {
-					idx.methods[m.Name] = true
-				}
-			case *compiler.FnDecl:
-				if d.Receiver != nil {
-					idx.methods[shortName(d.Name)] = true
-					idx.params[d.Receiver.Name] = true
-					if d.Receiver.IsMut {
-						idx.mutVars[d.Receiver.Name] = true
-					} else {
-						idx.readonlyVars[d.Receiver.Name] = true
-					}
-				} else {
-					idx.functions[shortName(d.Name)] = true
-				}
-				for _, tp := range d.TypeParams {
-					idx.typeParams[tp.Name] = true
-				}
-				for _, param := range d.Params {
-					idx.params[param.Name] = true
-					if param.IsMut {
-						idx.mutVars[param.Name] = true
-					} else {
-						idx.readonlyVars[param.Name] = true
-					}
-				}
-				if d.Body != nil {
-					collectBlockBindings(d.Body, idx)
-				}
-			case *compiler.ExternFnDecl:
-				idx.functions[shortName(d.Name)] = true
+	var (
+		stack        = []scopeFrame{{kind: blockCode, vars: map[string]localSym{}}}
+		pendingNext  = map[string]localSym{}
+		pendingKind  = blockCode
+		inFnHeader   = false
+		inTypeParams = false
+		parenDepth   = 0
+		bracketDepth = 0
+		data         []uint32
+		prevLine     = 0
+		prevCol      = 0
+	)
+
+	lookupLocal := func(name string) (localSym, bool) {
+		for s := len(stack) - 1; s >= 0; s-- {
+			if sym, ok := stack[s].vars[name]; ok {
+				return sym, true
 			}
 		}
+		return localSym{}, false
 	}
 
-	var data []uint32
-	prevLine, prevCol := 0, 0
+	currentBlockKind := func() blockKind {
+		return stack[len(stack)-1].kind
+	}
 
-	for i := 0; i < len(tokens); i++ {
-		tok := tokens[i]
-		if tok.Type != compiler.TokenIdent {
-			continue
-		}
-
-		var prevTok, nextTok compiler.Token
-		if i > 0 {
-			prevTok = tokens[i-1]
-		}
-		if i+1 < len(tokens) {
-			nextTok = tokens[i+1]
-		}
-
-		tokType, tokMod, ok := classifyIdent(tok.Val, prevTok, nextTok, idx)
-		if !ok {
-			continue
-		}
-
+	emit := func(tok compiler.Token, tokType, tokMod int) {
 		line := tok.Loc.Line - 1
 		col := tok.Loc.Col - 1
 		if line < 0 || col < 0 {
-			continue
+			return
 		}
 		if line < prevLine || (line == prevLine && col < prevCol) {
-			continue
+			return
 		}
-
 		deltaLine := line - prevLine
 		deltaStart := col
 		if deltaLine == 0 {
 			deltaStart = col - prevCol
 		}
 		length := len(utf16.Encode([]rune(tok.Val)))
-
 		data = append(data,
 			uint32(deltaLine),
 			uint32(deltaStart),
@@ -200,186 +193,258 @@ func SemanticTokensFull(uri, source string) map[string]any {
 		prevLine, prevCol = line, col
 	}
 
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		var prev, prev2, next compiler.Token
+		if i > 0 {
+			prev = tokens[i-1]
+		}
+		if i > 1 {
+			prev2 = tokens[i-2]
+		}
+		if i+1 < len(tokens) {
+			next = tokens[i+1]
+		}
+
+		// Track structure and block boundaries
+		switch tok.Type {
+		case compiler.TokenFn:
+			inFnHeader = true
+			pendingNext = map[string]localSym{}
+		case compiler.TokenStruct:
+			pendingKind = blockStruct
+		case compiler.TokenEnum:
+			pendingKind = blockEnum
+		case compiler.TokenTrait:
+			pendingKind = blockTrait
+		case compiler.TokenMatch:
+			pendingKind = blockMatch
+		case compiler.TokenLParen:
+			parenDepth++
+		case compiler.TokenRParen:
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case compiler.TokenLBracket:
+			if inFnHeader && parenDepth == 0 {
+				inTypeParams = true
+			}
+			bracketDepth++
+		case compiler.TokenRBracket:
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+			if inTypeParams && bracketDepth == 0 {
+				inTypeParams = false
+			}
+		case compiler.TokenLBrace:
+			k := pendingKind
+			pendingKind = blockCode
+			inFnHeader = false
+			stack = append(stack, scopeFrame{kind: k, vars: pendingNext})
+			pendingNext = map[string]localSym{}
+		case compiler.TokenRBrace:
+			if len(stack) > 1 {
+				stack = stack[:len(stack)-1]
+			}
+		}
+
+		if tok.Type != compiler.TokenIdent {
+			continue
+		}
+
+		// Built-in primitives, containers, and core functions
+		if isBuiltinPrimitive(tok.Val) {
+			emit(tok, semTokType, semModDefaultLibrary)
+			continue
+		}
+		if isBuiltinStruct(tok.Val) {
+			emit(tok, semTokStruct, semModDefaultLibrary)
+			continue
+		}
+		if isBuiltinFunc(tok.Val) && prev.Type != compiler.TokenDot {
+			emit(tok, semTokFunction, semModDefaultLibrary)
+			continue
+		}
+
+		// Qualified package::member
+		if next.Type == compiler.TokenColonColon {
+			emit(tok, semTokNamespace, 0)
+			continue
+		}
+		if prev.Type == compiler.TokenColonColon {
+			if idx.structs[tok.Val] {
+				emit(tok, semTokStruct, 0)
+			} else if idx.enums[tok.Val] {
+				emit(tok, semTokEnum, 0)
+			} else if idx.traits[tok.Val] {
+				emit(tok, semTokInterface, 0)
+			} else if next.Type == compiler.TokenLParen || next.Type == compiler.TokenLBracket || idx.functions[tok.Val] {
+				emit(tok, semTokFunction, 0)
+			} else if len(tok.Val) > 0 && tok.Val[0] >= 'A' && tok.Val[0] <= 'Z' {
+				emit(tok, semTokStruct, 0)
+			} else {
+				emit(tok, semTokFunction, 0)
+			}
+			continue
+		}
+
+		// Member access after "."
+		if prev.Type == compiler.TokenDot {
+			if next.Type == compiler.TokenLParen || next.Type == compiler.TokenLBracket {
+				emit(tok, semTokMethod, 0)
+			} else if idx.enumVariants[tok.Val] || (len(tok.Val) > 0 && tok.Val[0] >= 'A' && tok.Val[0] <= 'Z') {
+				emit(tok, semTokEnumMember, semModReadonly)
+			} else {
+				emit(tok, semTokProperty, 0)
+			}
+			continue
+		}
+
+		// Top-level declarations & alias
+		switch prev.Type {
+		case compiler.TokenStruct:
+			emit(tok, semTokStruct, semModDeclaration)
+			continue
+		case compiler.TokenEnum:
+			emit(tok, semTokEnum, semModDeclaration)
+			continue
+		case compiler.TokenTrait:
+			emit(tok, semTokInterface, semModDeclaration)
+			continue
+		case compiler.TokenAs:
+			emit(tok, semTokNamespace, semModDeclaration)
+			continue
+		}
+
+		// Inside struct / enum / trait definitions
+		if currentBlockKind() == blockStruct {
+			if next.Type == compiler.TokenColon {
+				emit(tok, semTokProperty, semModDeclaration)
+				continue
+			}
+		} else if currentBlockKind() == blockEnum && parenDepth == 0 {
+			emit(tok, semTokEnumMember, semModDeclaration)
+			continue
+		} else if currentBlockKind() == blockTrait && prev.Type == compiler.TokenFn {
+			emit(tok, semTokMethod, semModDeclaration)
+			continue
+		}
+
+		// Inside function signature header
+		if inFnHeader {
+			if inTypeParams {
+				pendingNext[tok.Val] = localSym{kind: semTokTypeParameter}
+				emit(tok, semTokTypeParameter, semModDeclaration)
+				continue
+			}
+			if parenDepth == 0 && (prev.Type == compiler.TokenFn || prev.Type == compiler.TokenRParen) {
+				if prev.Type == compiler.TokenRParen {
+					emit(tok, semTokMethod, semModDeclaration)
+				} else {
+					emit(tok, semTokFunction, semModDeclaration)
+				}
+				continue
+			}
+			// Receiver `(mut r Type)` or param `(mut x: Type, view y: Type, z: Type)`
+			if parenDepth > 0 && (next.Type == compiler.TokenColon || (prev.Type == compiler.TokenMut || prev.Type == compiler.TokenView || prev.Type == compiler.TokenLParen) && next.Type == compiler.TokenIdent) {
+				isMut := prev.Type == compiler.TokenMut
+				mod := semModDeclaration | semModReadonly
+				if isMut {
+					mod = semModDeclaration
+				}
+				pendingNext[tok.Val] = localSym{kind: semTokParameter, isMut: isMut}
+				emit(tok, semTokParameter, mod)
+				continue
+			}
+		}
+
+		// Variable declarations: `let x`, `let mut x`, `for item in`, `if let v =`, `while let v =`
+		if prev.Type == compiler.TokenLet || (prev.Type == compiler.TokenMut && prev2.Type == compiler.TokenLet) {
+			isMut := prev.Type == compiler.TokenMut
+			mod := semModDeclaration | semModReadonly
+			if isMut {
+				mod = semModDeclaration
+			}
+			stack[len(stack)-1].vars[tok.Val] = localSym{kind: semTokVariable, isMut: isMut}
+			emit(tok, semTokVariable, mod)
+			continue
+		}
+		if prev.Type == compiler.TokenFor {
+			pendingNext[tok.Val] = localSym{kind: semTokVariable, isMut: false}
+			emit(tok, semTokVariable, semModDeclaration|semModReadonly)
+			continue
+		}
+
+		// Struct literal field key: `Player{ pos: ..., vy: ... }`
+		if next.Type == compiler.TokenColon && (prev.Type == compiler.TokenLBrace || prev.Type == compiler.TokenComma) {
+			emit(tok, semTokProperty, 0)
+			continue
+		}
+
+		// Local parameter / variable in current lexical scope
+		if sym, ok := lookupLocal(tok.Val); ok {
+			mod := semModReadonly
+			if sym.isMut {
+				mod = 0
+			}
+			if sym.kind == semTokTypeParameter {
+				mod = 0
+			}
+			emit(tok, sym.kind, mod)
+			continue
+		}
+
+		// Known package-level symbols
+		if idx.structs[tok.Val] {
+			emit(tok, semTokStruct, 0)
+		} else if idx.enums[tok.Val] {
+			emit(tok, semTokEnum, 0)
+		} else if idx.traits[tok.Val] {
+			emit(tok, semTokInterface, 0)
+		} else if idx.enumVariants[tok.Val] {
+			emit(tok, semTokEnumMember, semModReadonly)
+		} else if idx.namespaces[tok.Val] {
+			emit(tok, semTokNamespace, 0)
+		} else if next.Type == compiler.TokenLParen || next.Type == compiler.TokenLBracket {
+			if idx.methods[tok.Val] && !idx.functions[tok.Val] {
+				emit(tok, semTokMethod, 0)
+			} else {
+				emit(tok, semTokFunction, 0)
+			}
+		} else if len(tok.Val) > 0 && tok.Val[0] >= 'A' && tok.Val[0] <= 'Z' {
+			emit(tok, semTokStruct, 0)
+		} else {
+			emit(tok, semTokVariable, 0)
+		}
+	}
+
 	if data == nil {
 		data = []uint32{}
 	}
 	return map[string]any{"data": data}
 }
 
-func classifyIdent(name string, prev, next compiler.Token, idx *semIndex) (int, int, bool) {
-	// Built-in types & functions
-	switch name {
+func isBuiltinPrimitive(s string) bool {
+	switch s {
 	case "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "string", "void":
-		return semTokType, semModDefaultLibrary, true
-	case "Chan", "Pool", "UbeHandle", "StringBuilder":
-		return semTokStruct, semModDefaultLibrary, true
-	case "println", "print", "format", "time_now_ms", "time_now_ns", "sleep_ms", "yield", "exit_process":
-		return semTokFunction, semModDefaultLibrary, true
+		return true
 	}
-
-	// Package qualifier before "::" (e.g. platform3d::load_model)
-	if next.Type == compiler.TokenColonColon {
-		return semTokNamespace, 0, true
-	}
-
-	// Member after "::" (e.g. platform3d::load_model, math::Vec3, http::Method)
-	if prev.Type == compiler.TokenColonColon {
-		if idx.structs[name] {
-			return semTokStruct, 0, true
-		}
-		if idx.enums[name] {
-			return semTokEnum, 0, true
-		}
-		if idx.traits[name] {
-			return semTokInterface, 0, true
-		}
-		if next.Type == compiler.TokenLParen || next.Type == compiler.TokenLBracket || idx.functions[name] {
-			return semTokFunction, 0, true
-		}
-		if len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z' {
-			return semTokStruct, 0, true
-		}
-		return semTokFunction, 0, true
-	}
-
-	// Member after "." (e.g. game.begin_frame(), game.is_running, Method.Get)
-	if prev.Type == compiler.TokenDot {
-		if next.Type == compiler.TokenLParen || next.Type == compiler.TokenLBracket {
-			return semTokMethod, 0, true
-		}
-		if idx.enumVariants[name] || (len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z') {
-			return semTokEnumMember, semModReadonly, true
-		}
-		return semTokProperty, 0, true
-	}
-
-	// Declarations
-	switch prev.Type {
-	case compiler.TokenStruct:
-		return semTokStruct, semModDeclaration, true
-	case compiler.TokenEnum:
-		return semTokEnum, semModDeclaration, true
-	case compiler.TokenTrait:
-		return semTokInterface, semModDeclaration, true
-	case compiler.TokenFn:
-		return semTokFunction, semModDeclaration, true
-	case compiler.TokenLet:
-		return semTokVariable, semModDeclaration | semModReadonly, true
-	case compiler.TokenMut:
-		// Could be `let mut x` or `(mut x Type)`
-		if next.Type == compiler.TokenIdent || next.Type == compiler.TokenColon {
-			return semTokVariable, semModDeclaration | semModModification, true
-		}
-	case compiler.TokenAs:
-		return semTokNamespace, semModDeclaration, true
-	}
-
-	// Struct literal field key (`width: 1280`) vs param (`width: i32`)
-	if next.Type == compiler.TokenColon && idx.fields[name] && !idx.params[name] {
-		return semTokProperty, 0, true
-	}
-
-	// Known symbol lookups
-	if idx.typeParams[name] {
-		return semTokTypeParameter, 0, true
-	}
-	if idx.structs[name] {
-		return semTokStruct, 0, true
-	}
-	if idx.enums[name] {
-		return semTokEnum, 0, true
-	}
-	if idx.traits[name] {
-		return semTokInterface, 0, true
-	}
-	if idx.enumVariants[name] {
-		return semTokEnumMember, semModReadonly, true
-	}
-	if idx.namespaces[name] {
-		return semTokNamespace, 0, true
-	}
-	if next.Type == compiler.TokenLParen || next.Type == compiler.TokenLBracket {
-		if idx.functions[name] {
-			return semTokFunction, 0, true
-		}
-		if idx.methods[name] {
-			return semTokMethod, 0, true
-		}
-		return semTokFunction, 0, true
-	}
-	if idx.params[name] {
-		if idx.mutVars[name] {
-			return semTokParameter, semModModification, true
-		}
-		return semTokParameter, semModReadonly, true
-	}
-	if idx.mutVars[name] {
-		return semTokVariable, semModModification, true
-	}
-	if idx.readonlyVars[name] {
-		return semTokVariable, semModReadonly, true
-	}
-	if strings.HasPrefix(name, "__") {
-		return semTokVariable, 0, true
-	}
-
-	return semTokVariable, 0, true
+	return false
 }
 
-func collectBlockBindings(b *compiler.BlockStmt, idx *semIndex) {
-	if b == nil {
-		return
+func isBuiltinStruct(s string) bool {
+	switch s {
+	case "Chan", "Pool", "UbeHandle", "StringBuilder":
+		return true
 	}
-	for _, st := range b.Stmts {
-		switch s := st.(type) {
-		case *compiler.LetStmt:
-			names := s.Names
-			if s.Name != "" {
-				names = append([]string{s.Name}, names...)
-			}
-			for _, n := range names {
-				if s.Mut {
-					idx.mutVars[n] = true
-				} else {
-					idx.readonlyVars[n] = true
-				}
-			}
-		case *compiler.IfStmt:
-			collectBlockBindings(s.Then, idx)
-			if els, ok := s.Else.(*compiler.BlockStmt); ok {
-				collectBlockBindings(els, idx)
-			}
-		case *compiler.IfLetStmt:
-			idx.readonlyVars[s.VarName] = true
-			collectBlockBindings(s.Then, idx)
-			if els, ok := s.Else.(*compiler.BlockStmt); ok {
-				collectBlockBindings(els, idx)
-			}
-		case *compiler.WhileStmt:
-			collectBlockBindings(s.Body, idx)
-		case *compiler.WhileLetStmt:
-			idx.readonlyVars[s.VarName] = true
-			collectBlockBindings(s.Body, idx)
-		case *compiler.ForStmt:
-			idx.readonlyVars[s.ItemName] = true
-			collectBlockBindings(s.Body, idx)
-		case *compiler.ArenaStmt:
-			collectBlockBindings(s.Body, idx)
-		case *compiler.MatchStmt:
-			for _, arm := range s.Arms {
-				for _, bName := range arm.Bindings {
-					idx.readonlyVars[bName] = true
-				}
-				if blk, ok := arm.Body.(*compiler.BlockStmt); ok {
-					collectBlockBindings(blk, idx)
-				}
-			}
-		case *compiler.SelectStmt:
-			for _, c := range s.Cases {
-				idx.readonlyVars[c.VarName] = true
-				collectBlockBindings(c.Body, idx)
-			}
-			collectBlockBindings(s.Default, idx)
-		}
+	return false
+}
+
+func isBuiltinFunc(s string) bool {
+	switch s {
+	case "println", "print", "format", "promote", "error", "time_now_ms", "time_now_ns", "sleep_ms", "yield", "exit_process":
+		return true
 	}
+	return false
 }

@@ -4,209 +4,94 @@
   "scopeName": "source.ube",
   "patterns": [
     { "include": "#comments" },
-    { "include": "#raw_strings" },
-    { "include": "#format_strings" },
     { "include": "#strings" },
-    { "include": "#keywords" },
-    { "include": "#constants" },
-    { "include": "#builtin_types" },
-    { "include": "#generic_types" },
-    { "include": "#builtin_functions" },
-    { "include": "#function_declaration" },
-    { "include": "#qualified-access" },
-    { "include": "#declarations" },
-    { "include": "#members-and-calls" },
     { "include": "#numbers" },
-    { "include": "#operators" },
-    { "include": "#delimiters" }
+    { "include": "#keywords" },
+    { "include": "#primitives" },
+    { "include": "#declarations" },
+    { "include": "#qualified-access" },
+    { "include": "#members-and-calls" },
+    { "include": "#types-and-vars" },
+    { "include": "#operators" }
   ],
   "repository": {
     "comments": {
       "patterns": [
-        {
-          "name": "comment.line.double-slash.ube",
-          "match": "//.*$"
-        },
-        {
-          "name": "comment.block.ube",
-          "begin": "/\\*",
-          "end": "\\*/"
-        }
-      ]
-    },
-    "raw_strings": {
-      "name": "string.quoted.raw.ube",
-      "begin": "`",
-      "end": "`"
-    },
-    "format_strings": {
-      "name": "string.quoted.format.ube",
-      "begin": "f\"",
-      "end": "\"",
-      "patterns": [
-        {
-          "name": "constant.character.escape.ube",
-          "match": "\\\\."
-        },
-        {
-          "name": "meta.embedded.interpolation.ube",
-          "begin": "\\{",
-          "end": "\\}",
-          "patterns": [
-            { "include": "source.ube" }
-          ]
-        }
+        { "name": "comment.line.double-slash.ube", "match": "//.*$" },
+        { "name": "comment.block.ube", "begin": "/\\*", "end": "\\*/" }
       ]
     },
     "strings": {
-      "name": "string.quoted.double.ube",
-      "begin": "\"",
-      "end": "\"",
       "patterns": [
         {
-          "name": "constant.character.escape.ube",
-          "match": "\\\\([nrt\\\\\"0]|x[0-9a-fA-F]{2})"
+          "name": "string.quoted.double.interpolated.ube",
+          "begin": "f\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.ube", "match": "\\\\." },
+            {
+              "name": "meta.interpolation.ube",
+              "begin": "\\{",
+              "end": "\\}",
+              "beginCaptures": { "0": { "name": "punctuation.definition.template-expression.begin.ube" } },
+              "endCaptures": { "0": { "name": "punctuation.definition.template-expression.end.ube" } },
+              "patterns": [{ "include": "$self" }]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.ube",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [{ "name": "constant.character.escape.ube", "match": "\\\\." }]
+        },
+        {
+          "name": "string.quoted.raw.ube",
+          "begin": "`",
+          "end": "`"
         }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.hex.ube", "match": "\\b0[xX][0-9a-fA-F_]+\\b" },
+        { "name": "constant.numeric.float.ube", "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*\\b" },
+        { "name": "constant.numeric.integer.ube", "match": "\\b[0-9][0-9_]*\\b" }
       ]
     },
     "keywords": {
       "patterns": [
         {
-          "name": "keyword.other.affine.move.ube storage.modifier.move.ube",
-          "match": "\\b(move)\\b"
-        },
-        {
           "name": "keyword.control.ube",
-          "match": "\\b(package|pub|fn|let|mut|view|struct|enum|match|if|else|while|for|in|return|break|continue|arena|promote|spawn|select|defer|or_else|extern|import|trait|as)\\b"
+          "match": "\\b(if|else|while|for|in|match|select|return|break|continue|defer|arena|spawn|or_else)\\b"
         },
         {
           "name": "keyword.declaration.ube",
-          "match": "\\b(package|let|mut|view|fn|struct|enum|trait|extern|import|as)\\b"
+          "match": "\\b(package|import|pub|fn|let|struct|enum|trait|extern|export)\\b"
         },
         {
           "name": "storage.modifier.ube",
-          "match": "\\b(mut|pub|view)\\b"
+          "match": "\\b(mut|view|move|as)\\b"
         },
-        {
-          "name": "keyword.other.ube",
-          "match": "\\b(pub|arena|promote|or_else)\\b"
-        }
-      ]
-    },
-    "constants": {
-      "patterns": [
         {
           "name": "constant.language.ube",
           "match": "\\b(true|false|none)\\b"
         }
       ]
     },
-    "builtin_types": {
+    "primitives": {
       "patterns": [
         {
-          "name": "entity.name.type.primitive.ube",
-          "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|string|StringBuilder|void)\\b"
-        }
-      ]
-    },
-    "generic_types": {
-      "patterns": [
+          "name": "support.type.primitive.ube",
+          "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|string|void)\\b"
+        },
         {
-          "name": "entity.name.type.class.ube",
-          "match": "\\b(Chan|Pool|Handle|Option|Result)\\b"
-        }
-      ]
-    },
-    "builtin_functions": {
-      "patterns": [
+          "name": "support.type.builtin.ube",
+          "match": "\\b(Chan|Pool|UbeHandle|StringBuilder)\\b"
+        },
         {
           "name": "support.function.builtin.ube",
-          "match": "\\b(print|println|eprint|eprintln|promote|panic|assert|error|clock_ms|clock_ns|env_get)\\b"
-        }
-      ]
-    },
-    "function_declaration": {
-      "patterns": [
-        {
-          "match": "\\b(fn)\\s+(?:\\((?:(mut|view)\\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\\s+([a-zA-Z_][a-zA-Z0-9_]*)\\)\\s+)?([a-zA-Z_][a-zA-Z0-9_]*)",
-          "captures": {
-            "1": { "name": "keyword.declaration.ube" },
-            "2": { "name": "storage.modifier.ube" },
-            "3": { "name": "variable.parameter.receiver.ube" },
-            "4": { "name": "entity.name.type.ube" },
-            "5": { "name": "entity.name.function.ube" }
-          }
-        }
-      ]
-    },
-    "numbers": {
-      "patterns": [
-        {
-          "name": "constant.numeric.hex.ube",
-          "match": "\\b0x[0-9a-fA-F]+\\b"
-        },
-        {
-          "name": "constant.numeric.bin.ube",
-          "match": "\\b0b[01]+\\b"
-        },
-        {
-          "name": "constant.numeric.float.ube",
-          "match": "\\b[0-9]+\\.[0-9]+([eE][+-]?[0-9]+)?\\b"
-        },
-        {
-          "name": "constant.numeric.decimal.ube",
-          "match": "\\b[0-9]+\\b"
-        }
-      ]
-    },
-    "operators": {
-      "patterns": [
-        {
-          "name": "keyword.operator.ube",
-          "match": "->|=>|\\.\\.|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|<<=|>>=|==|!=|<=|>=|<<|>>|&&|\\|\\||\\+|-|\\*|/|%|&|\\||\\^|~|=|!|\\?|<|>"
-        }
-      ]
-    },
-    "delimiters": {
-      "patterns": [
-        {
-          "name": "punctuation.separator.ube",
-          "match": "[,:;]"
-        },
-        {
-          "name": "punctuation.accessor.ube",
-          "match": "\\."
-        }
-      ]
-    },
-    "qualified-access": {
-      "patterns": [
-        {
-          "comment": "package::fn_call(...) or package::generic_fn[T](...)",
-          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(::)\\s*([a-z_][a-zA-Z0-9_]*)(?=\\s*(?:\\[[^\\]]*\\])?\\s*\\()",
-          "captures": {
-            "1": { "name": "entity.name.namespace.ube" },
-            "2": { "name": "punctuation.separator.namespace.ube" },
-            "3": { "name": "entity.name.function.ube" }
-          }
-        },
-        {
-          "comment": "package::Struct{...} or package::Type[T]",
-          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(::)\\s*([A-Z][a-zA-Z0-9_]*)",
-          "captures": {
-            "1": { "name": "entity.name.namespace.ube" },
-            "2": { "name": "punctuation.separator.namespace.ube" },
-            "3": { "name": "entity.name.type.ube" }
-          }
-        },
-        {
-          "comment": "Fallback package::symbol",
-          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(::)\\s*([a-zA-Z_][a-zA-Z0-9_]*)",
-          "captures": {
-            "1": { "name": "entity.name.namespace.ube" },
-            "2": { "name": "punctuation.separator.namespace.ube" },
-            "3": { "name": "variable.other.readwrite.ube" }
-          }
+          "match": "\\b(println|print|format|promote|error|time_now_ms|time_now_ns|sleep_ms|yield|exit_process)\\b"
         }
       ]
     },
@@ -234,7 +119,6 @@
           }
         },
         {
-          "comment": "Method declaration: fn (mut r Rect) area(...)",
           "match": "\\b(fn)\\s*(\\([^)]*\\))\\s*([a-zA-Z_][a-zA-Z0-9_]*)",
           "captures": {
             "1": { "name": "keyword.declaration.function.ube" },
@@ -242,7 +126,6 @@
           }
         },
         {
-          "comment": "Function declaration: fn main(...)",
           "match": "\\b(fn)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
           "captures": {
             "1": { "name": "keyword.declaration.function.ube" },
@@ -251,10 +134,37 @@
         }
       ]
     },
+    "qualified-access": {
+      "patterns": [
+        {
+          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(::)\\s*([a-z_][a-zA-Z0-9_]*)(?=\\s*(?:\\[[^\\]]*\\])?\\s*\\()",
+          "captures": {
+            "1": { "name": "entity.name.namespace.ube" },
+            "2": { "name": "punctuation.separator.namespace.ube" },
+            "3": { "name": "entity.name.function.ube" }
+          }
+        },
+        {
+          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(::)\\s*([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "entity.name.namespace.ube" },
+            "2": { "name": "punctuation.separator.namespace.ube" },
+            "3": { "name": "entity.name.type.struct.ube" }
+          }
+        },
+        {
+          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(::)\\s*([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "entity.name.namespace.ube" },
+            "2": { "name": "punctuation.separator.namespace.ube" },
+            "3": { "name": "variable.other.readwrite.ube" }
+          }
+        }
+      ]
+    },
     "members-and-calls": {
       "patterns": [
         {
-          "comment": "Method call: .method(...) or .method[T](...)",
           "match": "(\\.)\\s*([a-z_][a-zA-Z0-9_]*)(?=\\s*(?:\\[[^\\]]*\\])?\\s*\\()",
           "captures": {
             "1": { "name": "punctuation.accessor.ube" },
@@ -262,7 +172,6 @@
           }
         },
         {
-          "comment": "Enum variant access: Enum.Variant",
           "match": "(\\.)\\s*([A-Z][a-zA-Z0-9_]*)",
           "captures": {
             "1": { "name": "punctuation.accessor.ube" },
@@ -270,7 +179,6 @@
           }
         },
         {
-          "comment": "Struct field access: .field",
           "match": "(\\.)\\s*([a-z_][a-zA-Z0-9_]*)",
           "captures": {
             "1": { "name": "punctuation.accessor.ube" },
@@ -278,29 +186,33 @@
           }
         },
         {
-          "comment": "Free function call: foo(...) or foo[T](...)",
           "match": "\\b([a-z_][a-zA-Z0-9_]*)(?=\\s*(?:\\[[^\\]]*\\])?\\s*\\()",
           "captures": {
             "1": { "name": "entity.name.function.ube" }
           }
         },
         {
-          "comment": "Struct literal: Foo{...} or Foo[T]{...}",
-          "match": "\\b([A-Z][a-zA-Z0-9_]*)(?=\\s*(?:\\[[^\\]]*\\])?\\s*\\{)",
+          "comment": "Field key in struct declaration or struct literal: `name: ...`",
+          "match": "\\b([a-z_][a-zA-Z0-9_]*)(?=\\s*:)",
           "captures": {
-            "1": { "name": "entity.name.type.struct.ube" }
+            "1": { "name": "variable.other.property.ube" }
           }
-        },
-        {
-          "comment": "PascalCase types (structs, enums, traits)",
-          "match": "\\b[A-Z][a-zA-Z0-9_]*\\b",
-          "name": "entity.name.type.ube"
-        },
-        {
-          "comment": "Lowercase variables / bindings",
-          "match": "\\b[a-z_][a-zA-Z0-9_]*\\b",
-          "name": "variable.other.readwrite.ube"
         }
+      ]
+    },
+    "types-and-vars": {
+      "patterns": [
+        { "name": "entity.name.type.struct.ube", "match": "\\b[A-Z][a-zA-Z0-9_]*\\b" },
+        { "name": "variable.other.readwrite.ube", "match": "\\b[a-z_][a-zA-Z0-9_]*\\b" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.arrow.ube", "match": "->|=>" },
+        { "name": "keyword.operator.comparison.ube", "match": "==|!=|<=|>=|<|>" },
+        { "name": "keyword.operator.logical.ube", "match": "&&|\\|\\||!" },
+        { "name": "keyword.operator.assignment.ube", "match": "\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|<<=|>>=|=" },
+        { "name": "keyword.operator.arithmetic.ube", "match": "\\+|-|\\*|/|%" }
       ]
     }
   }
