@@ -141,8 +141,14 @@ case "$RESOLVED" in
         echo -e "${RED}WARN: ube not on PATH. Add $INSTALL_DIR to PATH.${NC}" >&2
         ;;
     *)
-        echo -e "${RED}WARN: which ube -> $RESOLVED (not $INSTALL_DIR/ube).${NC}" >&2
-        echo -e "${RED}      Remove the stale path from \$PATH or delete the binary.${NC}" >&2
+        echo -e "${YELLOW}==> Removing stale binary at $RESOLVED...${NC}"
+        if [ -w "$RESOLVED" ] || [ -w "$(dirname "$RESOLVED")" ]; then
+            rm -f "$RESOLVED"
+        else
+            sudo rm -f "$RESOLVED"
+        fi
+        hash -r 2>/dev/null || true
+        echo -e "${GREEN}✓ Removed stale $RESOLVED (now using $INSTALL_DIR/ube)${NC}"
         ;;
 esac
 

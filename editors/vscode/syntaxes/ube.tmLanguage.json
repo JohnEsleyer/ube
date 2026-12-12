@@ -13,6 +13,9 @@
     { "include": "#generic_types" },
     { "include": "#builtin_functions" },
     { "include": "#function_declaration" },
+    { "include": "#qualified-access" },
+    { "include": "#declarations" },
+    { "include": "#members-and-calls" },
     { "include": "#numbers" },
     { "include": "#operators" },
     { "include": "#delimiters" }
@@ -173,6 +176,130 @@
         {
           "name": "punctuation.accessor.ube",
           "match": "\\."
+        }
+      ]
+    },
+    "qualified-access": {
+      "patterns": [
+        {
+          "comment": "package::fn_call(...) or package::generic_fn[T](...)",
+          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(::)\\s*([a-z_][a-zA-Z0-9_]*)(?=\\s*(?:\\[[^\\]]*\\])?\\s*\\()",
+          "captures": {
+            "1": { "name": "entity.name.namespace.ube" },
+            "2": { "name": "punctuation.separator.namespace.ube" },
+            "3": { "name": "entity.name.function.ube" }
+          }
+        },
+        {
+          "comment": "package::Struct{...} or package::Type[T]",
+          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(::)\\s*([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "entity.name.namespace.ube" },
+            "2": { "name": "punctuation.separator.namespace.ube" },
+            "3": { "name": "entity.name.type.ube" }
+          }
+        },
+        {
+          "comment": "Fallback package::symbol",
+          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(::)\\s*([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "entity.name.namespace.ube" },
+            "2": { "name": "punctuation.separator.namespace.ube" },
+            "3": { "name": "variable.other.readwrite.ube" }
+          }
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(struct)\\s+([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.struct.ube" },
+            "2": { "name": "entity.name.type.struct.ube" }
+          }
+        },
+        {
+          "match": "\\b(enum)\\s+([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.enum.ube" },
+            "2": { "name": "entity.name.type.enum.ube" }
+          }
+        },
+        {
+          "match": "\\b(trait)\\s+([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.trait.ube" },
+            "2": { "name": "entity.name.type.interface.ube" }
+          }
+        },
+        {
+          "comment": "Method declaration: fn (mut r Rect) area(...)",
+          "match": "\\b(fn)\\s*(\\([^)]*\\))\\s*([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.function.ube" },
+            "3": { "name": "entity.name.function.method.ube" }
+          }
+        },
+        {
+          "comment": "Function declaration: fn main(...)",
+          "match": "\\b(fn)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.function.ube" },
+            "2": { "name": "entity.name.function.ube" }
+          }
+        }
+      ]
+    },
+    "members-and-calls": {
+      "patterns": [
+        {
+          "comment": "Method call: .method(...) or .method[T](...)",
+          "match": "(\\.)\\s*([a-z_][a-zA-Z0-9_]*)(?=\\s*(?:\\[[^\\]]*\\])?\\s*\\()",
+          "captures": {
+            "1": { "name": "punctuation.accessor.ube" },
+            "2": { "name": "entity.name.function.member.ube" }
+          }
+        },
+        {
+          "comment": "Enum variant access: Enum.Variant",
+          "match": "(\\.)\\s*([A-Z][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "punctuation.accessor.ube" },
+            "2": { "name": "variable.other.enummember.ube" }
+          }
+        },
+        {
+          "comment": "Struct field access: .field",
+          "match": "(\\.)\\s*([a-z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "punctuation.accessor.ube" },
+            "2": { "name": "variable.other.property.ube" }
+          }
+        },
+        {
+          "comment": "Free function call: foo(...) or foo[T](...)",
+          "match": "\\b([a-z_][a-zA-Z0-9_]*)(?=\\s*(?:\\[[^\\]]*\\])?\\s*\\()",
+          "captures": {
+            "1": { "name": "entity.name.function.ube" }
+          }
+        },
+        {
+          "comment": "Struct literal: Foo{...} or Foo[T]{...}",
+          "match": "\\b([A-Z][a-zA-Z0-9_]*)(?=\\s*(?:\\[[^\\]]*\\])?\\s*\\{)",
+          "captures": {
+            "1": { "name": "entity.name.type.struct.ube" }
+          }
+        },
+        {
+          "comment": "PascalCase types (structs, enums, traits)",
+          "match": "\\b[A-Z][a-zA-Z0-9_]*\\b",
+          "name": "entity.name.type.ube"
+        },
+        {
+          "comment": "Lowercase variables / bindings",
+          "match": "\\b[a-z_][a-zA-Z0-9_]*\\b",
+          "name": "variable.other.readwrite.ube"
         }
       ]
     }

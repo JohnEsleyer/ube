@@ -312,3 +312,39 @@ func TestLSP_Hover_ScopeColonColonQualifiedMember(t *testing.T) {
 		t.Errorf("expected math package hover for clamp, got: %s", val)
 	}
 }
+
+func TestLSP_SemanticTokensFull(t *testing.T) {
+	source := `package main
+
+fn main() {
+    let m = platform3d::load_model("bot_buddy.glb")
+}
+`
+	res := SemanticTokensFull("file:///test.ube", source)
+	data, ok := res["data"].([]uint32)
+	if !ok {
+		t.Fatalf("expected []uint32 data, got %T", res["data"])
+	}
+	if len(data) == 0 || len(data)%5 != 0 {
+		t.Fatalf("expected non-empty semantic token quintuples, got len=%d", len(data))
+	}
+
+	// Find token types for platform3d (length 10) and load_model (length 10)
+	var foundNamespace, foundFunction bool
+	for i := 0; i < len(data); i += 5 {
+		length := data[i+2]
+		tokType := data[i+3]
+		if length == uint32(len("platform3d")) && tokType == semTokNamespace {
+			foundNamespace = true
+		}
+		if length == uint32(len("load_model")) && tokType == semTokFunction {
+			foundFunction = true
+		}
+	}
+	if !foundNamespace {
+		t.Errorf("expected platform3d to be classified as semTokNamespace")
+	}
+	if !foundFunction {
+		t.Errorf("expected load_model to be classified as semTokFunction")
+	}
+}

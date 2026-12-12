@@ -114,6 +114,13 @@ func Run() {
 					"signatureHelpProvider": map[string]any{
 						"triggerCharacters": []string{"(", ","},
 					},
+					"semanticTokensProvider": map[string]any{
+						"legend": map[string]any{
+							"tokenTypes":     semanticTokenTypes,
+							"tokenModifiers": semanticTokenModifiers,
+						},
+						"full": true,
+					},
 				},
 			}
 		case "initialized":
@@ -238,6 +245,15 @@ func Run() {
 			} else {
 				result = []any{}
 			}
+		case "textDocument/semanticTokens/full":
+			var p struct {
+				TextDocument textDoc `json:"textDocument"`
+			}
+			_ = json.Unmarshal(m.Params, &p)
+			docsMu.RLock()
+			src := openDocs[p.TextDocument.URI]
+			docsMu.RUnlock()
+			result = SemanticTokensFull(p.TextDocument.URI, src)
 		case "shutdown":
 			result = nil
 		case "exit":

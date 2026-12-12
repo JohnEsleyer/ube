@@ -151,7 +151,26 @@
           ]
         }
       }
-    }
+    },
+    "semanticTokenScopes": [
+      {
+        "language": "ube",
+        "scopes": {
+          "namespace": ["entity.name.namespace.ube"],
+          "struct": ["entity.name.type.struct.ube"],
+          "enum": ["entity.name.type.enum.ube"],
+          "interface": ["entity.name.type.interface.ube"],
+          "enumMember": ["variable.other.enummember.ube"],
+          "function": ["entity.name.function.ube"],
+          "method": ["entity.name.function.member.ube"],
+          "property": ["variable.other.property.ube"],
+          "parameter": ["variable.parameter.ube"],
+          "variable": ["variable.other.readwrite.ube"],
+          "variable.readonly": ["variable.other.constant.ube"],
+          "typeParameter": ["entity.name.type.parameter.ube"]
+        }
+      }
+    ]
   },
   "scripts": {
     "compile": "npx esbuild src/extension.ts --bundle --outfile=extension.js --external:vscode --format=cjs --platform=node",
