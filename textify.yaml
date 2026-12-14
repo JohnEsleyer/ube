@@ -22,20 +22,19 @@ max_file_size: 512000
 #   textify start --group=wasi2  -> WASI 0.2 component-model backend + stdlib only
 #   textify start --group=frontend -> target-agnostic compiler frontend + CLI
 groups:
-  cli: full
-  compiler: fll
+  cli: signatures
+  compiler: signatures
   frontend: signatures
-  wasi1: full
-  wasi2: full
-  common_std: full
-  wasm_binary: full
+  wasi1: signatures
+  wasi2: signatures
+  common_std: signatures
+  wasm_binary: signatures
   lsp: full
-  formatter: full
+  formatter: signatures
   wasm_sandbox: full
   tests: signatures
   docs: full
   editors: signatures
-  external: full
   others: full
 
 dirs:
@@ -151,7 +150,7 @@ dirs:
 
   # Architecture Specifications, Post-Mortems & Plans
   _dev:
-    enabled: false
+    enabled: true
     group: docs
     include:
       - /docs
@@ -165,18 +164,9 @@ dirs:
     group: editors
     extensions:
   
-  # External Libraries 
-  _external:
-    enabled: true
-    group: external
-    extensions:
-      - rs
-      - ube
-      - toml
-  
   # Groot Engine
   _groot:
-    enabled: true
+    enabled: false
     exclude:
       - /legacy
     group: others
@@ -185,5 +175,13 @@ dirs:
       - rs
       - mod
       - ron
+      - ube
+  
+  # CodeCircuit
+  _codecircuit:
+    enabled: false
+    exclude:
+    group: others
+    extensions:
       - ube
 

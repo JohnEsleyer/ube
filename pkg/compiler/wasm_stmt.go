@@ -118,6 +118,7 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 				if opType == "" {
 					opType = ctx.inferExprType(s.RHS)
 				}
+				emitWidthCoercion(buf, opType, ctx.inferExprType(s.RHS))
 				if err := emitCompoundOp(buf, s.Op, opType); err != nil {
 					return err
 				}
@@ -162,6 +163,7 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 				if opType == "" {
 					opType = ctx.inferExprType(s.RHS)
 				}
+				emitWidthCoercion(buf, opType, ctx.inferExprType(s.RHS))
 				if err := emitCompoundOp(buf, s.Op, opType); err != nil {
 					return err
 				}
@@ -1150,6 +1152,8 @@ func emitCompoundOp(buf *bytes.Buffer, op string, operandType string) error {
 	// does not use %= on floats; reject that combination explicitly rather
 	// than emitting the wrong opcode.
 	isFloat := operandType == "f32" || operandType == "f64"
+	is64 := operandType == "i64" || operandType == "u64"
+	isUnsigned := operandType == "u32" || operandType == "u16" || operandType == "u8" || operandType == "u64"
 	switch op {
 	case "+=":
 		buf.WriteByte(familyBase)
@@ -1165,15 +1169,43 @@ func emitCompoundOp(buf *bytes.Buffer, op string, operandType string) error {
 		}
 		buf.WriteByte(familyBase + 0x05)
 	case "&=":
-		buf.WriteByte(0x71)
+		if is64 {
+			buf.WriteByte(0x83) // i64.and
+		} else {
+			buf.WriteByte(0x71) // i32.and
+		}
 	case "|=":
-		buf.WriteByte(0x72)
+		if is64 {
+			buf.WriteByte(0x84) // i64.or
+		} else {
+			buf.WriteByte(0x72) // i32.or
+		}
 	case "^=":
-		buf.WriteByte(0x73)
+		if is64 {
+			buf.WriteByte(0x85) // i64.xor
+		} else {
+			buf.WriteByte(0x73) // i32.xor
+		}
 	case "<<=":
-		buf.WriteByte(0x74)
+		if is64 {
+			buf.WriteByte(0x86) // i64.shl
+		} else {
+			buf.WriteByte(0x74) // i32.shl
+		}
 	case ">>=":
-		buf.WriteByte(0x75)
+		if is64 {
+			if isUnsigned {
+				buf.WriteByte(0x88) // i64.shr_u
+			} else {
+				buf.WriteByte(0x87) // i64.shr_s
+			}
+		} else {
+			if isUnsigned {
+				buf.WriteByte(0x76) // i32.shr_u
+			} else {
+				buf.WriteByte(0x75) // i32.shr_s
+			}
+		}
 	default:
 		return fmt.Errorf("unsupported assignment operator: %s", op)
 	}

@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+)
 
 func TestClassifyTypeMismatch(t *testing.T) {
 	class, fields := classifyMessage("Type mismatch: expected 'i32', got 'string'")
@@ -39,3 +44,34 @@ func TestClassifyViewDiagnostics(t *testing.T) {
 		t.Fatalf("expected invalid_move|param:data, got %s|%s", class, fields)
 	}
 }
+
+func TestFormatDiagnosticFrame(t *testing.T) {
+	dir := t.TempDir()
+	file := dir + "/bad.ube"
+	// CRLF line endings, tabs, and no trailing newline.
+	src := "package main\r\n\r\nfn main() {\r\n\tlet x: i32 = \"hi\"\r\n}"
+	if err := os.WriteFile(file, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := fmt.Errorf("[%s:4:2] Type mismatch: expected 'i32', got 'string'", file)
+	got := formatDiagnostic(err)
+
+	for _, want := range []string{
+		"Error: Type mismatch",
+		"--> " + file + ":4:2",
+		"3 | fn main() {",
+		"4 |     let x: i32 = \"hi\"", // tab expanded to 4 spaces
+		"  |     ^",
+		"5 | }",
+		"help: check the expected type",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("frame missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "\r") {
+		t.Fatalf("frame leaked carriage returns:\n%q", got)
+	}
+}
+

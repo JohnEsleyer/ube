@@ -115,6 +115,11 @@ type wasmEmitter struct {
 	nextScopeID   int32
 	TraceScopes   []TraceScopeInfo
 	userExports   map[string]uint32
+	funcNames     map[uint32]string
+	funcSites     map[uint32]SourceLocation
+	numImports    uint32
+	userFuncStart uint32
+	userFuncEnd   uint32
 }
 
 func newWasmEmitter() *wasmEmitter {
@@ -132,6 +137,8 @@ func newWasmEmitter() *wasmEmitter {
 		moduleAliases: make(map[string]string),
 		traceImports:  make(map[string]uint32),
 		userExports:   make(map[string]uint32),
+		funcNames:     make(map[uint32]string),
+		funcSites:     make(map[uint32]SourceLocation),
 		dataOffset:    staticDataOff,
 		nextScopeID:   1,
 	}
@@ -350,6 +357,8 @@ func (e *wasmEmitter) compile(prog *Program) ([]byte, error) {
 
 	// Index defined functions
 	funcOffset := uint32(len(e.imports))
+	e.numImports = funcOffset
+	e.userFuncStart = funcOffset
 	var fnDecls []*FnDecl
 	var mainFn *FnDecl
 
@@ -357,10 +366,12 @@ func (e *wasmEmitter) compile(prog *Program) ([]byte, error) {
 		if fn, ok := decl.(*FnDecl); ok {
 			fnDecls = append(fnDecls, fn)
 			fnIdx := funcOffset + uint32(len(fnDecls)-1)
+			e.funcSites[fnIdx] = fn.At
 			if fn.Receiver != nil {
 				key := fn.Receiver.Type.String() + "." + fn.Name
 				e.methodIndices[key] = fnIdx
 				e.fnReturns[key] = fn.RetType
+				e.funcNames[fnIdx] = key
 
 				// Also register the receiver's bare short name so calls
 				// emitted with an unqualified receiver type resolve to the
@@ -376,6 +387,7 @@ func (e *wasmEmitter) compile(prog *Program) ([]byte, error) {
 			} else {
 				e.fnIndices[fn.Name] = fnIdx
 				e.fnReturns[fn.Name] = fn.RetType
+				e.funcNames[fnIdx] = fn.Name
 				// Alias the bare short name so intra-module calls resolve.
 				if i := strings.LastIndexByte(fn.Name, '.'); i >= 0 {
 					bare := fn.Name[i+1:]
@@ -401,6 +413,7 @@ func (e *wasmEmitter) compile(prog *Program) ([]byte, error) {
 	if mainFn == nil {
 		return nil, fmt.Errorf("no 'main' function found in program")
 	}
+	e.userFuncEnd = funcOffset + uint32(len(fnDecls))
 
 	if os.Getenv("UBE_DEBUG_FNS") != "" {
 		type kv struct {
@@ -451,12 +464,14 @@ func (e *wasmEmitter) compile(prog *Program) ([]byte, error) {
 	helperIdx := funcOffset + uint32(len(fnDecls))
 	for _, spec := range layerHelpers {
 		e.fnIndices[spec.Name] = helperIdx
+		e.funcNames[helperIdx] = spec.Name
 		helperIdx++
 	}
 
 	// _start runs last: the module entrypoint exporting the WASI command ABI.
 	startIdx := helperIdx
 	e.fnIndices["_start"] = startIdx
+	e.funcNames[startIdx] = "_start"
 
 	// Validate the print helper ABI contract between the core emitter and
 	// the host layer.
@@ -522,7 +537,40 @@ func (e *wasmEmitter) compile(prog *Program) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := e.validateCoreModule(coreBytes); err != nil {
+		return nil, err
+	}
 	return coreBytes, nil
+}
+
+// validateCoreModule runs a full structural/type/stack check over the encoded
+// module, plus definite-assignment analysis for user functions. A failure here
+// means the compiler emitted an invalid module from accepted source, so it is
+// reported as an internal compiler error with the source span of the function.
+func (e *wasmEmitter) validateCoreModule(binary []byte) error {
+	opts := wasm.ValidateOptions{
+		CheckDefiniteAssignment: true,
+		UserFuncStart:           e.userFuncStart,
+		UserFuncEnd:             e.userFuncEnd,
+	}
+	err := wasm.ValidateModule(binary, opts)
+	if err == nil {
+		return nil
+	}
+	if verr, ok := err.(*wasm.ValidationError); ok && verr.FuncIdx >= 0 {
+		name := e.funcNames[uint32(verr.FuncIdx)]
+		if name == "" {
+			name = fmt.Sprintf("func %d", verr.FuncIdx)
+		}
+		if site, ok := e.funcSites[uint32(verr.FuncIdx)]; ok {
+			kind := "internal compiler error"
+			if wasm.IsUnassignedLocalError(err) {
+				kind = "internal compiler error: unassigned local read"
+			}
+			return fmt.Errorf("[%s] error[UBE-CODEGEN-001] %s while generating WebAssembly for `%s` (Wasm func %d): %s\n  = note: this is a codegen bug, not a problem with your source\n  = help: report it with the source file and the emitted .wat", site, kind, name, verr.FuncIdx, verr.Message)
+		}
+	}
+	return fmt.Errorf("error[UBE-WASM-001] invalid WebAssembly generated: %w", err)
 }
 
 type fnContext struct {
@@ -907,6 +955,28 @@ func (e *wasmEmitter) assembleBinary() ([]byte, error) {
 		writeUleb128(&dataSec, uint32(len(e.data)))
 		dataSec.Write(e.data)
 		writeSection(&out, secData, dataSec.Bytes())
+	}
+
+	// Standard "name" custom section (function names), useful for stack traces
+	// and for the source-mapped diagnostics in _dev/problems/diagnostics.md.
+	if len(e.funcNames) > 0 {
+		var sub bytes.Buffer
+		idxs := make([]int, 0, len(e.funcNames))
+		for idx := range e.funcNames {
+			idxs = append(idxs, int(idx))
+		}
+		sort.Ints(idxs)
+		writeUleb128(&sub, uint32(len(idxs)))
+		for _, idx := range idxs {
+			writeUleb128(&sub, uint32(idx))
+			writeString(&sub, e.funcNames[uint32(idx)])
+		}
+		var nameSec bytes.Buffer
+		writeString(&nameSec, "name")
+		writeUleb128(&nameSec, 1) // subsection id: function names
+		writeUleb128(&nameSec, uint32(sub.Len()))
+		nameSec.Write(sub.Bytes())
+		writeSection(&out, secCustom, nameSec.Bytes())
 	}
 
 	return out.Bytes(), nil

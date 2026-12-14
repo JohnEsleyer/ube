@@ -637,3 +637,86 @@ fn main() {}
 		t.Errorf("expected mutual exclusion error, got: %v", err)
 	}
 }
+
+func TestTypechecker_ArenaRejectsOuterMutSliceArg(t *testing.T) {
+	source := `package main
+
+struct Particle {
+	x: f32,
+	y: f32
+}
+
+fn push_particle(mut list: []Particle) {
+	list.push(Particle{ x: 1.0, y: 2.0 })
+}
+
+fn main() {
+	let mut particles = []Particle{}
+	arena {
+		push_particle(mut particles)
+	}
+}
+`
+	tokens, err := compiler.NewLexer("test.ube", source).Tokenize()
+	if err != nil {
+		t.Fatalf("lex failed: %v", err)
+	}
+	prog, err := compiler.NewParser(tokens).ParseProgram()
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	err = compiler.NewTypechecker().Check(prog)
+	if err == nil {
+		t.Fatal("expected compile error when passing outer-scope slice as mut argument inside arena")
+	}
+	if !strings.Contains(err.Error(), "arena") {
+		t.Fatalf("expected arena escape error, got: %v", err)
+	}
+}
+
+func TestTypechecker_AutoArenaSkipsLoopWithOuterMutArg(t *testing.T) {
+	source := `package main
+
+struct Particle {
+	x: f32
+}
+
+fn push_particle(mut list: []Particle) {
+	list.push(Particle{ x: 42.0 })
+}
+
+fn main() {
+	let mut particles = []Particle{}
+	let mut i = 0
+	while i < 3 {
+		let scratch = f"iter {i}"
+		println(scratch)
+		push_particle(mut particles)
+		i += 1
+	}
+	println(particles.len)
+}
+`
+	tokens, err := compiler.NewLexer("test.ube", source).Tokenize()
+	if err != nil {
+		t.Fatalf("lex failed: %v", err)
+	}
+	prog, err := compiler.NewParser(tokens).ParseProgram()
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if err := compiler.NewTypechecker().Check(prog); err != nil {
+		t.Fatalf("typecheck failed: %v", err)
+	}
+	for _, d := range prog.Decls {
+		fn, ok := d.(*compiler.FnDecl)
+		if !ok || fn.Name != "main" {
+			continue
+		}
+		for _, st := range fn.Body.Stmts {
+			if ws, ok := st.(*compiler.WhileStmt); ok && ws.IsArena {
+				t.Fatal("expected while loop passing outer mut slice to not be promoted to IsArena")
+			}
+		}
+	}
+}

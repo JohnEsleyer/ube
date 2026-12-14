@@ -39,6 +39,58 @@ func applyStdlibOverlay(backend targets.Backend) {
 	}
 }
 
+// activateBackend resolves the target, installs its stdlib overlay, and
+// registers the host/ABI layers used by lowering. check and build share this
+// so `ube check` cannot certify code that `ube build` rejects.
+func activateBackend(target string) targets.Backend {
+	backend := getBackend(target)
+	applyStdlibOverlay(backend)
+	if target == "wasi2" {
+		compiler.RegisterHostLayer(wasi2.NewHostLayer())
+		compiler.RegisterAbiLayer(wasi2.NewAbiLayer())
+	} else {
+		compiler.RegisterHostLayer(wasi1.NewHostLayer())
+	}
+	return backend
+}
+
+// enrichWITError turns late "missing component import mapping" failures into a
+// source-located UBE-WIT-002 diagnostic naming the extern declaration.
+func enrichWITError(prog *compiler.Program, err error) error {
+	if err == nil || prog == nil {
+		return err
+	}
+	const marker = "missing component import mapping for "
+	msg := err.Error()
+	idx := strings.Index(msg, marker)
+	if idx < 0 {
+		return err
+	}
+	key := strings.TrimSpace(msg[idx+len(marker):])
+	if line := strings.IndexByte(key, '\n'); line >= 0 {
+		key = strings.TrimSpace(key[:line])
+	}
+	for _, decl := range prog.Decls {
+		ext, ok := decl.(*compiler.ExternFnDecl)
+		if !ok {
+			continue
+		}
+		module := ext.Module
+		if module == "" {
+			module = "env"
+		}
+		importName := ext.ImportName
+		if importName == "" {
+			importName = ext.Name
+		}
+		if module+"#"+importName != key {
+			continue
+		}
+		return fmt.Errorf("[%s] error[UBE-WIT-002] component import has no host mapping: %s\n  = note: extern import '%s' from '%s' is not provided by the selected target\n  = help: add a component import mapping in the manifest, or avoid this module", ext.At, key, importName, module)
+	}
+	return fmt.Errorf("error[UBE-WIT-002] component import has no host mapping: %s\n  = help: add a component import mapping in the manifest, or avoid this module", key)
+}
+
 // targetLabel returns a short, human-readable name for a build/check target.
 func targetLabel(target string) string {
 	abs, err := filepath.Abs(target)

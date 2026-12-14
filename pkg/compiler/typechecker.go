@@ -120,6 +120,12 @@ type Typechecker struct {
 	Global        *TypeEnvironment
 	Externs       map[string]bool
 	ModuleAliases map[string]string
+	arenaNotes    []string
+}
+
+// noteAutoArena records an implicit arena decision for --explain-arenas.
+func (tc *Typechecker) noteAutoArena(kind string, at SourceLocation) {
+	tc.arenaNotes = append(tc.arenaNotes, fmt.Sprintf("%s at %s: body allocates; implicit arena scope inserted (values allocated here are invalid after this iteration)", kind, at))
 }
 
 func NewTypechecker() *Typechecker {
@@ -602,6 +608,9 @@ func (tc *Typechecker) Check(prog *Program) error {
 				return err
 			}
 		}
+	}
+	if prog != nil {
+		prog.ArenaNotes = append(prog.ArenaNotes, tc.arenaNotes...)
 	}
 	return nil
 }

@@ -198,20 +198,15 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 			return err
 		}
 
-		// Mixed-width arithmetic: when the operation is evaluated at 64-bit
-		// width but the right operand was emitted as a 32-bit integer (for
-		// example a literal shift count or bit mask), widen it to i64.
-		if opType == "i64" || opType == "u64" {
+		// Mixed-width arithmetic: when an operation is evaluated at a
+		// different integer width than the right operand was emitted at
+		// (for example `i32 << i64`, `i64 & i32`, or a literal shift
+		// count), normalise the right operand to the operation width.
+		// Without this, the Wasm validator sees e.g. i32/i64 on the same
+		// operand stack slot for a type-specific opcode.
+		if isIntegerWidth(opType) {
 			rt := ctx.inferExprType(e.Right)
-			switch rt {
-			case "", "i64", "u64", "f32", "f64":
-			default:
-				if opType == "u64" {
-					buf.WriteByte(0xad) // i64.extend_i32_u
-				} else {
-					buf.WriteByte(0xac) // i64.extend_i32_s
-				}
-			}
+			emitWidthCoercion(buf, opType, rt)
 		}
 
 		switch opType {
@@ -623,6 +618,26 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 		}
 		buf.WriteByte(0x21)
 		writeUleb128(buf, endLocal)
+
+		// Enforce 0 <= start <= end <= len with unsigned comparisons.
+		// Without this, a slice expression could fabricate a header whose
+		// length reaches outside the backing storage, defeating the index
+		// bounds check performed on later element accesses.
+		var lenLocal uint32
+		switch tt := e.TargetType.(type) {
+		case StringType, SliceType:
+			lenLocal = ctx.allocLocal(valTypeI32)
+			emitRawGetLocal(buf, targetLocal)
+			emitI32Load(buf, 4, 2)
+			emitRawSetLocal(buf, lenLocal)
+		case ArrayType:
+			lenLocal = ctx.allocLocal(valTypeI32)
+			emitRawConstI32(buf, int32(tt.Size))
+			emitRawSetLocal(buf, lenLocal)
+		}
+		if lenLocal != 0 {
+			ctx.emitSliceBoundsCheck(buf, startLocal, endLocal, lenLocal)
+		}
 
 		hdrLocal := ctx.allocLocal(valTypeI32)
 		ctx.emitAlloc(buf, hdrSize, hdrLocal)
@@ -2700,6 +2715,40 @@ func (ctx *fnContext) payloadLayout(t UbeType) (int32, bool) {
 	return 4, false
 }
 
+// isIntegerWidth reports whether a Ube type name is an integer evaluated at
+// 32-bit (i32/u32/u16/u8/bool) or 64-bit (i64/u64) Wasm width.
+func isIntegerWidth(t string) bool {
+	switch t {
+	case "i32", "u32", "u16", "u8", "i64", "u64":
+		return true
+	}
+	return false
+}
+
+// emitWidthCoercion adapts an already-emitted integer value from actualType to
+// targetType. It is a no-op when both operands share a width or when either
+// side is a float (floats need explicit casts in source).
+func emitWidthCoercion(buf *bytes.Buffer, targetType, actualType string) {
+	if !isIntegerWidth(targetType) || actualType == "" {
+		return
+	}
+	target64 := targetType == "i64" || targetType == "u64"
+	if target64 {
+		if actualType == "i64" || actualType == "u64" {
+			return
+		}
+		if targetType == "u64" {
+			buf.WriteByte(0xad) // i64.extend_i32_u
+		} else {
+			buf.WriteByte(0xac) // i64.extend_i32_s
+		}
+		return
+	}
+	if actualType == "i64" || actualType == "u64" {
+		buf.WriteByte(0xa7) // i32.wrap_i64
+	}
+}
+
 // emitBoundsCheck traps when idx >= bound using an unsigned comparison, which
 // also rejects negative indices because they appear as huge u32 values.
 func (ctx *fnContext) emitBoundsCheck(buf *bytes.Buffer, idxLocal, boundLocal uint32) {
@@ -2719,6 +2768,28 @@ func (ctx *fnContext) emitConstantBoundsCheck(buf *bytes.Buffer, idxLocal uint32
 	buf.WriteByte(0x04)
 	buf.WriteByte(valTypeVoid)
 	buf.WriteByte(0x00) // unreachable
+	buf.WriteByte(0x0b)
+}
+
+// emitSliceBoundsCheck verifies start <= end <= len. All comparisons are
+// unsigned, so negative start/end values are rejected as huge u32 values.
+func (ctx *fnContext) emitSliceBoundsCheck(buf *bytes.Buffer, startLocal, endLocal, lenLocal uint32) {
+	// start > end -> trap
+	emitRawGetLocal(buf, startLocal)
+	emitRawGetLocal(buf, endLocal)
+	buf.WriteByte(0x4b) // i32.gt_u
+	buf.WriteByte(0x04)
+	buf.WriteByte(valTypeVoid)
+	buf.WriteByte(0x00)
+	buf.WriteByte(0x0b)
+
+	// end > len -> trap
+	emitRawGetLocal(buf, endLocal)
+	emitRawGetLocal(buf, lenLocal)
+	buf.WriteByte(0x4b) // i32.gt_u
+	buf.WriteByte(0x04)
+	buf.WriteByte(valTypeVoid)
+	buf.WriteByte(0x00)
 	buf.WriteByte(0x0b)
 }
 

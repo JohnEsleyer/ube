@@ -50,6 +50,7 @@ type Program struct {
 	Decls         []Decl
 	ModuleAliases map[string]string // local alias -> canonical package name
 	EntryModule   string            // declared package name of the entry file
+	ArenaNotes    []string          // arena/auto-arena decisions recorded by Typechecker
 }
 
 func (p *Program) Loc() SourceLocation { return p.At }

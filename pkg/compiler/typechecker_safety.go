@@ -96,6 +96,56 @@ func (tc *Typechecker) hasLifetimeSeen(t UbeType, seen map[string]bool) bool {
 	return false
 }
 
+// containsArenaBackedStorage reports whether t is, or can hold pointers to,
+// bump-arena-allocated data (strings, slices, StringBuilders, trait objects,
+// or structs/enums/tuples/optionals/results).
+func (tc *Typechecker) containsArenaBackedStorage(t UbeType, seen map[string]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = tc.resolveType(t)
+	switch v := t.(type) {
+	case PrimitiveType, ChanType, PoolType, RangeType:
+		return false
+	case StringType, StringBuilderType, SliceType, TraitType:
+		return true
+	case ArrayType:
+		return tc.containsArenaBackedStorage(v.Elem, seen)
+	case OptionalType:
+		return tc.containsArenaBackedStorage(v.Inner, seen)
+	case ResultType:
+		return tc.containsArenaBackedStorage(v.Ok, seen) || tc.containsArenaBackedStorage(v.Err, seen)
+	case TupleType:
+		for _, el := range v.Elems {
+			if tc.containsArenaBackedStorage(el, seen) {
+				return true
+			}
+		}
+		return false
+	case CustomType:
+		name := tc.canonicalName(v.Name)
+		if seen[name] {
+			return false
+		}
+		seen[name] = true
+		if fields, ok := tc.Global.Structs[name]; ok {
+			for _, f := range fields {
+				if tc.containsArenaBackedStorage(f.Type, seen) {
+					return true
+				}
+			}
+			return false
+		}
+		if _, ok := tc.Global.Enums[name]; ok {
+			return true
+		}
+		return false
+	case GenericInstanceType:
+		return true
+	}
+	return false
+}
+
 func (tc *Typechecker) exprDepth(expr Expr, env *TypeEnvironment) int {
 	switch e := expr.(type) {
 	case *IdentExpr:

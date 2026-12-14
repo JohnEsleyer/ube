@@ -66,6 +66,16 @@ func classifyMessage(msg string) (class, fields string) {
 			return "use_after_move", "var:" + m[1]
 		}
 		return "use_after_move", ""
+	case strings.Contains(msg, "cannot pass outer-scope") && strings.Contains(msg, "inside an arena"):
+		if m := reQuotedVar.FindStringSubmatch(msg); m != nil {
+			return "arena_mut_escape", "var:" + m[1]
+		}
+		return "arena_mut_escape", ""
+	case strings.Contains(msg, "without promote()"):
+		if m := reQuotedVar.FindStringSubmatch(msg); m != nil {
+			return "arena_escape", "var:" + m[1]
+		}
+		return "arena_escape", ""
 	case strings.Contains(msg, "cannot return view parameter"):
 		if m := reQuotedVar.FindStringSubmatch(msg); m != nil {
 			return "escape_error", "view:" + m[1]

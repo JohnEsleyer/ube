@@ -8,14 +8,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/JohnEsleyer/ube/pkg/compiler"
 	"github.com/JohnEsleyer/ube/pkg/targets"
-	"github.com/JohnEsleyer/ube/pkg/targets/wasi1"
-	"github.com/JohnEsleyer/ube/pkg/targets/wasi2"
 )
 
 var buildOptLevel string
 var buildTarget string = "wasi2"
+var buildExplainArenas bool
 
 func optimizeWasmFile(wasmPath, optLevel string) (bool, error) {
 	if optLevel == "" {
@@ -46,15 +44,7 @@ func build(args []string) error {
 	stopAnim := startSpinner("compiling " + fileName + "...")
 	start := time.Now()
 
-	backend := getBackend(buildTarget)
-	applyStdlibOverlay(backend)
-
-	if buildTarget == "wasi2" {
-		compiler.RegisterHostLayer(wasi2.NewHostLayer())
-		compiler.RegisterAbiLayer(wasi2.NewAbiLayer())
-	} else {
-		compiler.RegisterHostLayer(wasi1.NewHostLayer())
-	}
+	backend := activateBackend(buildTarget)
 
 	ast, _, err := loadAndCheck(file)
 	if err != nil {
@@ -74,7 +64,7 @@ func build(args []string) error {
 	})
 	if err != nil {
 		stopAnim()
-		return fmt.Errorf("failed to compile to WebAssembly: %w", err)
+		return fmt.Errorf("failed to compile to WebAssembly: %w", enrichWITError(ast, err))
 	}
 
 	if dir := filepath.Dir(output); dir != "" && dir != "." {
@@ -102,6 +92,16 @@ func build(args []string) error {
 	elapsed := time.Since(start).Round(time.Millisecond)
 	stopAnim()
 
+	if buildExplainArenas {
+		if len(ast.ArenaNotes) == 0 {
+			fmt.Fprintln(os.Stderr, "  (no implicit arenas inserted)")
+		} else {
+			for _, note := range ast.ArenaNotes {
+				fmt.Fprintf(os.Stderr, "  arena: %s\n", note)
+			}
+		}
+	}
+
 	optTag := ""
 	if optApplied {
 		optTag = fmt.Sprintf(" [%s]", buildOptLevel)
@@ -119,6 +119,7 @@ func parseBuildArgs(args []string) (file, output string, ai bool, err error) {
 	targetSet := false
 	output = ""
 	buildTarget = "wasi2"
+	buildExplainArenas = false
 	for i := 0; i < len(args); i++ {
 		switch {
 		case args[i] == "-o":
@@ -146,6 +147,8 @@ func parseBuildArgs(args []string) (file, output string, ai bool, err error) {
 			i++
 		case args[i] == "--ai":
 			ai = true
+		case args[i] == "--explain-arenas" || args[i] == "--emit-arena-plan":
+			buildExplainArenas = true
 		case args[i] == "--release":
 			buildOptLevel = "-O3"
 		case args[i] == "-O" || args[i] == "-O0" || args[i] == "-O1" || args[i] == "-O2" || args[i] == "-O3" || args[i] == "-Os" || args[i] == "-Oz":

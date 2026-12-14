@@ -97,10 +97,172 @@ func readUleb128Bytes(data []byte) (uint32, int) {
 	return 0, 0
 }
 
+func readSleb128Bytes(data []byte) int {
+	for i, b := range data {
+		if b&0x80 == 0 {
+			return i + 1
+		}
+		if i >= 9 {
+			return 0
+		}
+	}
+	return 0
+}
+
+// wasmInsnLen returns the byte length of the single WebAssembly instruction
+// starting at code[0]. Advancing strictly by instruction boundaries prevents
+// immediate bytes (e.g. local index 33 = 0x21 or float constants) from being
+// misinterpreted as opcodes by peepholeOptimizeWasm.
+func wasmInsnLen(code []byte) int {
+	if len(code) == 0 {
+		return 0
+	}
+	op := code[0]
+	switch op {
+	case wasm.OpUnreachable, wasm.OpNop, wasm.OpElse, wasm.OpEnd, wasm.OpReturn, wasm.OpDrop, wasm.OpSelect:
+		return 1
+	case wasm.OpBlock, wasm.OpLoop, wasm.OpIf:
+		if len(code) < 2 {
+			return 1
+		}
+		switch code[1] {
+		case 0x40, 0x7f, 0x7e, 0x7d, 0x7c, 0x70, 0x6f:
+			return 2
+		default:
+			n := readSleb128Bytes(code[1:])
+			if n == 0 {
+				return 1
+			}
+			return 1 + n
+		}
+	case wasm.OpBr, wasm.OpBrIf, wasm.OpCall,
+		wasm.OpLocalGet, wasm.OpLocalSet, wasm.OpLocalTee,
+		wasm.OpGlobalGet, wasm.OpGlobalSet, wasm.OpTableGet, wasm.OpTableSet:
+		_, n := readUleb128Bytes(code[1:])
+		if n == 0 {
+			return 1
+		}
+		return 1 + n
+	case wasm.OpBrTable:
+		pos := 1
+		cnt, n := readUleb128Bytes(code[pos:])
+		if n == 0 {
+			return 1
+		}
+		pos += n
+		for k := uint32(0); k <= cnt; k++ {
+			_, ln := readUleb128Bytes(code[pos:])
+			if ln == 0 {
+				return 1
+			}
+			pos += ln
+		}
+		return pos
+	case wasm.OpCallIndirect:
+		pos := 1
+		_, n1 := readUleb128Bytes(code[pos:])
+		if n1 == 0 {
+			return 1
+		}
+		pos += n1
+		_, n2 := readUleb128Bytes(code[pos:])
+		if n2 == 0 {
+			return 1
+		}
+		return pos + n2
+	case wasm.OpI32Load, wasm.OpI64Load, wasm.OpF32Load, wasm.OpF64Load,
+		wasm.OpI32Load8S, wasm.OpI32Load8U, wasm.OpI32Load16S, wasm.OpI32Load16U,
+		wasm.OpI64Load8S, wasm.OpI64Load8U, wasm.OpI64Load16S, wasm.OpI64Load16U,
+		wasm.OpI64Load32S, wasm.OpI64Load32U,
+		wasm.OpI32Store, wasm.OpI64Store, wasm.OpF32Store, wasm.OpF64Store,
+		wasm.OpI32Store8, wasm.OpI32Store16, wasm.OpI64Store8, wasm.OpI64Store16, wasm.OpI64Store32:
+		pos := 1
+		_, n1 := readUleb128Bytes(code[pos:])
+		if n1 == 0 {
+			return 1
+		}
+		pos += n1
+		_, n2 := readUleb128Bytes(code[pos:])
+		if n2 == 0 {
+			return 1
+		}
+		return pos + n2
+	case wasm.OpMemorySize, wasm.OpMemoryGrow:
+		if len(code) < 2 {
+			return 1
+		}
+		return 2
+	case wasm.OpI32Const, wasm.OpI64Const:
+		n := readSleb128Bytes(code[1:])
+		if n == 0 {
+			return 1
+		}
+		return 1 + n
+	case wasm.OpF32Const:
+		if len(code) < 5 {
+			return 1
+		}
+		return 5
+	case wasm.OpF64Const:
+		if len(code) < 9 {
+			return 1
+		}
+		return 9
+	case 0xFC:
+		pos := 1
+		subop, n := readUleb128Bytes(code[pos:])
+		if n == 0 {
+			return 1
+		}
+		pos += n
+		switch subop {
+		case 0, 1, 2, 3, 4, 5, 6, 7: // trunc_sat
+			return pos
+		case 8: // memory.init: dataIdx + memIdx
+			_, n1 := readUleb128Bytes(code[pos:])
+			if n1 == 0 {
+				return pos
+			}
+			pos += n1
+			_, n2 := readUleb128Bytes(code[pos:])
+			if n2 == 0 {
+				return pos
+			}
+			return pos + n2
+		case 9, 11, 13, 15, 16, 17: // single uleb immediate
+			_, n1 := readUleb128Bytes(code[pos:])
+			if n1 == 0 {
+				return pos
+			}
+			return pos + n1
+		case 10, 12, 14: // memory.copy / table.init / table.copy: two uleb immediates
+			_, n1 := readUleb128Bytes(code[pos:])
+			if n1 == 0 {
+				return pos
+			}
+			pos += n1
+			_, n2 := readUleb128Bytes(code[pos:])
+			if n2 == 0 {
+				return pos
+			}
+			return pos + n2
+		}
+		return pos
+	default:
+		// All remaining core numeric opcodes are single-byte.
+		return 1
+	}
+}
+
 // peepholeOptimizeWasm applies byte-level peephole rewrites to already-emitted
 // WebAssembly instruction bytes. This is a second-pass complement to optimizeIR;
 // it catches patterns that survive IR lowering (e.g. from wasm_emit.go paths that
 // do not go through EmitFunctionBody).
+//
+// The scan advances strictly by decoded instruction boundaries. An earlier
+// byte-at-a-time scan could reinterpret an immediate byte (local index 32/33,
+// float payloads, etc.) as an opcode and rewrite a valid body into an invalid
+// one; see _dev/problems/incident-2026-12-14-invalid-wasm.md.
 func peepholeOptimizeWasm(code []byte) []byte {
 	if len(code) == 0 {
 		return code
@@ -109,19 +271,23 @@ func peepholeOptimizeWasm(code []byte) []byte {
 	n := len(code)
 	i := 0
 	for i < n {
-		// local.set X (0x21 <uleb>) followed by local.get X (0x20 <uleb>) -> local.tee X (0x22 <uleb>)
-		if code[i] == 0x21 && i+1 < n {
+		insLen := wasmInsnLen(code[i:])
+		if insLen <= 0 || i+insLen > n {
+			insLen = 1
+		}
+		next := i + insLen
+
+		if code[i] == wasm.OpLocalSet && next < n {
 			setIdxStart := i + 1
-			setIdx, setLen := readUleb128Bytes(code[setIdxStart:])
-			if setLen > 0 {
-				afterSet := setIdxStart + setLen
-				if afterSet < n && code[afterSet] == 0x20 {
-					getIdxStart := afterSet + 1
-					getIdx, getLen := readUleb128Bytes(code[getIdxStart:])
+			setIdx, setLen := readUleb128Bytes(code[setIdxStart:next])
+			if setLen > 0 && next+1 <= n && code[next] == wasm.OpLocalGet {
+				getInsLen := wasmInsnLen(code[next:])
+				if getInsLen >= 2 {
+					getIdx, getLen := readUleb128Bytes(code[next+1 : next+getInsLen])
 					if getLen > 0 && setIdx == getIdx {
-						out = append(out, 0x22)
+						out = append(out, wasm.OpLocalTee)
 						out = append(out, code[setIdxStart:setIdxStart+setLen]...)
-						i = getIdxStart + getLen
+						i = next + getInsLen
 						continue
 					}
 				}
@@ -129,22 +295,21 @@ func peepholeOptimizeWasm(code []byte) []byte {
 		}
 
 		// i32.const 0 (0x41 0x00) + i32.add (0x6a) -> elide both
-		if i+2 < n && code[i] == 0x41 && code[i+1] == 0x00 && code[i+2] == 0x6a {
-			i += 3
+		if code[i] == wasm.OpI32Const && next < n &&
+			next+1 <= n && insLen == 2 && code[i+1] == 0x00 && code[next] == wasm.OpI32Add {
+			i = next + 1
 			continue
 		}
 
 		// i32.const 1 (0x41 0x01) + i32.mul (0x6c) -> elide both
-		if i+2 < n && code[i] == 0x41 && code[i+1] == 0x01 && code[i+2] == 0x6c {
-			i += 3
+		if code[i] == wasm.OpI32Const && next < n &&
+			insLen == 2 && code[i+1] == 0x01 && code[next] == wasm.OpI32Mul {
+			i = next + 1
 			continue
 		}
 
-		// i32.const 0 (0x41 0x00) + i32.sub (0x6b) -> elide both (0 - x is not identity; skip this)
-		// NOTE: 0 - x ≠ identity; we intentionally do NOT elide this case.
-
-		out = append(out, code[i])
-		i++
+		out = append(out, code[i:i+insLen]...)
+		i += insLen
 	}
 	return out
 }

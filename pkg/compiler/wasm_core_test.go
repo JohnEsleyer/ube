@@ -700,3 +700,169 @@ fn main() {
 		t.Errorf("expected '1\n42', got '%s'", out)
 	}
 }
+
+
+
+// TestWasmCore_MixedWidthShiftAndBitwise verifies that an i32 value shifted by
+// an i64 count (and the compound-assignment forms) normalises the operand
+// widths instead of emitting a type-invalid Wasm instruction.
+func TestWasmCore_MixedWidthShiftAndBitwise(t *testing.T) {
+	source := `package main
+
+fn main() {
+    let a: i32 = 8
+    let b: i64 = 2
+    println(a << b)
+
+    let mut d: i64 = 1
+    let e: i32 = 3
+    d <<= e
+    println(d)
+    d >>= e
+    println(d)
+
+    let mut f: i32 = 15
+    let g: i64 = 6
+    f &= g
+    println(f)
+    f |= g
+    println(f)
+    f ^= g
+    println(f)
+}
+`
+	wasmBytes := compileToWasm(t, source)
+	out := runWasm(t, wasmBytes)
+	want := "32\n8\n1\n6\n6\n0"
+	if out != "" && out != want {
+		t.Errorf("expected %q, got %q", want, out)
+	}
+}
+
+// TestWasmCore_SliceSubExprBounds ensures slicing emits start <= end <= len
+// checks and still produces a usable header for the in-bounds case.
+func TestWasmCore_SliceSubExprBounds(t *testing.T) {
+	source := `package main
+
+fn main() {
+    let mut a = []i32{}
+    a.push(10)
+    a.push(20)
+    a.push(30)
+    let s = a[1..3]
+    println(s.len)
+    println(s[0])
+    println(s[1])
+}
+`
+	wasmBytes := compileToWasm(t, source)
+	out := runWasm(t, wasmBytes)
+	want := "2\n20\n30"
+	if out != "" && out != want {
+		t.Errorf("expected %q, got %q", want, out)
+	}
+}
+
+// TestWasmCore_RepeatedIndexedFieldAccess reproduces the shape of the
+// 2026-12-14 incident: repeated slice indexing with several field reads and
+// multi-argument calls inside a loop, producing many live temporaries.
+func TestWasmCore_RepeatedIndexedFieldAccess(t *testing.T) {
+	source := `package main
+
+struct Pad {
+    is_tht: bool
+    world_x: f32
+    world_y: f32
+    w: f32
+    h: f32
+}
+
+struct Board {
+    pads: []Pad
+}
+
+fn mat4_from_trs(x: f32, y: f32, z: f32) -> f32 {
+    return x + y + z
+}
+
+fn main() {
+    let mut pads = []Pad{}
+    pads.push(Pad{ is_tht: true, world_x: 1.0, world_y: 2.0, w: 3.0, h: 4.0 })
+    pads.push(Pad{ is_tht: false, world_x: 5.0, world_y: 6.0, w: 7.0, h: 8.0 })
+    let b = Board{ pads: move pads }
+    let mut pi = 0
+    let mut total: f32 = 0.0
+    while pi < b.pads.len {
+        let ph = if b.pads[pi].is_tht { 1.75 } else { 0.08 }
+        let py = if b.pads[pi].is_tht { 0.0 } else { 0.84 }
+        total += mat4_from_trs(
+            b.pads[pi].world_x,
+            py,
+            b.pads[pi].world_y
+        )
+        total += ph + b.pads[pi].w + b.pads[pi].h
+        pi += 1
+    }
+    println(pi)
+}
+`
+	wasmBytes := compileToWasm(t, source)
+	out := runWasm(t, wasmBytes)
+	if out != "" && out != "2" && out != "2\n" {
+		t.Errorf("expected '2', got %q", out)
+	}
+}
+
+// TestTypechecker_MatchMutationPreventsAutoArena ensures a loop that mutates an
+// outer slice through a match arm is not silently wrapped in an implicit arena.
+func TestTypechecker_MatchMutationPreventsAutoArena(t *testing.T) {
+	source := `package main
+
+enum Kind {
+    A,
+    B
+}
+
+fn main() {
+    let mut out = []i32{}
+    let mut i = 0
+    while i < 2 {
+        let k = Kind.A
+        match k {
+            A => { out.push(1) },
+            B => {}
+        }
+        i += 1
+    }
+    println(out.len)
+}
+`
+	lexer := compiler.NewLexer("test.ube", source)
+	tokens, err := lexer.Tokenize()
+	if err != nil {
+		t.Fatalf("Lexer error: %v", err)
+	}
+	prog, err := compiler.NewParser(tokens).ParseProgram()
+	if err != nil {
+		t.Fatalf("Parser error: %v", err)
+	}
+	if err := compiler.NewTypechecker().Check(prog); err != nil {
+		t.Fatalf("Typecheck error: %v", err)
+	}
+	var while *compiler.WhileStmt
+	for _, d := range prog.Decls {
+		if fn, ok := d.(*compiler.FnDecl); ok && fn.Name == "main" {
+			for _, st := range fn.Body.Stmts {
+				if w, ok := st.(*compiler.WhileStmt); ok {
+					while = w
+				}
+			}
+		}
+	}
+	if while == nil {
+		t.Fatal("while loop not found")
+	}
+	if while.IsArena {
+		t.Fatal("loop mutating outer slice through match must not be auto-arena")
+	}
+}

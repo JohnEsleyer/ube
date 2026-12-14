@@ -219,6 +219,11 @@ func (p *Parser) parsePostfix() Expr {
 			if !p.check(TokenColon) && !p.check(TokenDotDot) {
 				idx = p.parseExpr()
 			}
+			if rng, ok := idx.(*RangeExpr); ok {
+				p.expect(TokenRBracket, "Expected ']'")
+				node = &SliceSubExpr{At: loc, Target: node, Start: rng.Start, End: rng.End}
+				continue
+			}
 			if p.check(TokenColon) || p.check(TokenDotDot) {
 				p.advance()
 				var end Expr

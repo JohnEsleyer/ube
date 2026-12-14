@@ -9,9 +9,52 @@ func (tc *Typechecker) checkCallArgs(args []Expr, params []FieldDecl, escaping [
 
 // checkCallArgsWithReceiver verifies call arguments, enforces move semantics,
 // and rejects aliasing between mutable loans in a single call.
+func (tc *Typechecker) checkOuterMutLoanInArena(
+	arg Expr,
+	env *TypeEnvironment,
+	loc SourceLocation,
+	kind string, // "mut argument" or "mut receiver"
+) error {
+	if env.ScopeDepth <= 0 {
+		return nil
+	}
+	inner, isMut := mutArgOperand(arg)
+	if !isMut {
+		inner = arg
+	}
+	root := variableRoot(inner)
+	if root == "" {
+		return nil
+	}
+	info, ok := env.LookupVar(root)
+	if !ok {
+		return nil
+	}
+	// Variable was declared in an outer scope/arena relative to the current arena.
+	if info.Depth < env.ScopeDepth && tc.containsArenaBackedStorage(info.Type, map[string]bool{}) {
+		return fmt.Errorf(
+			"[%s] cannot pass outer-scope '%s' (%s) as %s inside an arena block (mutations or reallocations inside the arena would dangle on arena exit)",
+			loc, root, info.Type.String(), kind,
+		)
+	}
+	return nil
+}
+
 func (tc *Typechecker) checkCallArgsWithReceiver(receiver Expr, receiverMut bool, args []Expr, params []FieldDecl, escaping []bool, env *TypeEnvironment, loc SourceLocation) error {
 	if len(args) != len(params) {
 		return fmt.Errorf("[%s] function expects %d arguments, got %d", loc, len(params), len(args))
+	}
+	if receiverMut && receiver != nil {
+		if err := tc.checkOuterMutLoanInArena(receiver, env, loc, "mut receiver"); err != nil {
+			return err
+		}
+	}
+	for i, arg := range args {
+		if i < len(params) && params[i].IsMut {
+			if err := tc.checkOuterMutLoanInArena(arg, env, loc, "mut argument"); err != nil {
+				return err
+			}
+		}
 	}
 
 	mutRoots := make(map[string]bool)

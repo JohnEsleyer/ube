@@ -250,6 +250,22 @@ var witLowerOpts = map[string]canonOptsSpec{
 	"ube:graphics/trace@0.2.0#span-end":                                               {},
 	"ube:graphics/trace@0.2.0#metric-u32":                                             {utf8: true, memory: true},
 	"ube:graphics/trace@0.2.0#delta-time":                                             {},
+	"ube:graphics/text@0.2.0#draw-text":                                               {utf8: true, memory: true},
+	"ube:graphics/text@0.2.0#measure-text":                                            {utf8: true, memory: true},
+	"ube:hardware/mcu@0.2.0#get-pin-snapshot":                                         {memory: true, realloc: true},
+	"ube:hardware/mcu@0.2.0#get-mcu-status":                                           {memory: true, realloc: true},
+	"ube:hardware/mcu@0.2.0#get-component-state":                                      {memory: true, realloc: true},
+	"ube:hardware/mcu@0.2.0#get-component-name-len":                                   {},
+	"ube:hardware/mcu@0.2.0#get-component-name-word":                                  {},
+	"ube:hardware/mcu@0.2.0#get-warning-len":                                          {},
+	"ube:hardware/mcu@0.2.0#get-warning-word":                                         {},
+	"ube:hardware/mcu@0.2.0#get-serial-count":                                         {},
+	"ube:hardware/mcu@0.2.0#get-serial-line-len":                                      {},
+	"ube:hardware/mcu@0.2.0#get-serial-line-word":                                     {},
+	"ube:hardware/mcu@0.2.0#toggle-button":                                            {},
+	"ube:hardware/mcu@0.2.0#set-potentiometer":                                        {},
+	"ube:hardware/mcu@0.2.0#set-led-resistor":                                         {},
+	"ube:hardware/mcu@0.2.0#reset-mcu":                                                {},
 	"wasi:cli/stdout@0.2.0#get-stdout":                                                {},
 	"wasi:cli/stderr@0.2.0#get-stderr":                                                {},
 	"wasi:cli/stdin@0.2.0#get-stdin":                                                  {},
@@ -1591,6 +1607,112 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 		compFuncs["ube:graphics/trace@0.2.0#span-end"] = cb.aliasCompFunc(iIdx, "span-end")
 		compFuncs["ube:graphics/trace@0.2.0#metric-u32"] = cb.aliasCompFunc(iIdx, "metric-u32")
 		compFuncs["ube:graphics/trace@0.2.0#delta-time"] = cb.aliasCompFunc(iIdx, "delta-time")
+	}
+
+	if neededMod["ube:graphics/text@0.2.0"] {
+		var ib instTypeBuilder
+		// draw-text: func(x: f32, y: f32, size-px: f32, text: string, r: f32, g: f32, b: f32, a: f32)
+		drawTextFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"x", uint32(compValF32)},
+			{"y", uint32(compValF32)},
+			{"size-px", uint32(compValF32)},
+			{"text", uint32(compValString)},
+			{"r", uint32(compValF32)},
+			{"g", uint32(compValF32)},
+			{"b", uint32(compValF32)},
+			{"a", uint32(compValF32)},
+		}, false, 0))
+		ib.exportFunc("draw-text", drawTextFnT)
+
+		// measure-text: func(size-px: f32, text: string) -> f32
+		measureTextFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"size-px", uint32(compValF32)},
+			{"text", uint32(compValString)},
+		}, true, uint32(compValF32)))
+		ib.exportFunc("measure-text", measureTextFnT)
+
+		tIdx := cb.emitType(ib.encode())
+		iIdx := cb.emitImportInstance("ube:graphics/text@0.2.0", tIdx)
+		compFuncs["ube:graphics/text@0.2.0#draw-text"] = cb.aliasCompFunc(iIdx, "draw-text")
+		compFuncs["ube:graphics/text@0.2.0#measure-text"] = cb.aliasCompFunc(iIdx, "measure-text")
+	}
+
+	if neededMod["ube:hardware/mcu@0.2.0"] {
+		var ib instTypeBuilder
+		listF32T := ib.addDefType([]byte{0x70, compValF32})
+		listU32T := ib.addDefType([]byte{0x70, compValU32})
+
+		type paramSpec struct {
+			name string
+			ty   uint32
+		}
+		addFn := func(name string, params []struct {
+			name string
+			ty   uint32
+		}, hasRes bool, resTy uint32) {
+			t := ib.addDefType(encodeFuncType(params, hasRes, resTy))
+			ib.exportFunc(name, t)
+		}
+
+		addFn("get-pin-snapshot", nil, true, listF32T)
+		addFn("get-mcu-status", nil, true, listU32T)
+		addFn("get-component-state", []struct {
+			name string
+			ty   uint32
+		}{{"idx", uint32(compValU32)}}, true, listF32T)
+		addFn("get-component-name-len", []struct {
+			name string
+			ty   uint32
+		}{{"idx", uint32(compValU32)}}, true, uint32(compValU32))
+		addFn("get-component-name-word", []struct {
+			name string
+			ty   uint32
+		}{{"idx", uint32(compValU32)}, {"word-idx", uint32(compValU32)}}, true, uint32(compValU64))
+		addFn("get-warning-len", nil, true, uint32(compValU32))
+		addFn("get-warning-word", []struct {
+			name string
+			ty   uint32
+		}{{"word-idx", uint32(compValU32)}}, true, uint32(compValU64))
+		addFn("get-serial-count", nil, true, uint32(compValU32))
+		addFn("get-serial-line-len", []struct {
+			name string
+			ty   uint32
+		}{{"idx", uint32(compValU32)}}, true, uint32(compValU32))
+		addFn("get-serial-line-word", []struct {
+			name string
+			ty   uint32
+		}{{"idx", uint32(compValU32)}, {"word-idx", uint32(compValU32)}}, true, uint32(compValU64))
+		addFn("toggle-button", []struct {
+			name string
+			ty   uint32
+		}{{"idx", uint32(compValU32)}}, false, 0)
+		addFn("set-potentiometer", []struct {
+			name string
+			ty   uint32
+		}{{"idx", uint32(compValU32)}, {"pos", uint32(compValF32)}}, false, 0)
+		addFn("set-led-resistor", []struct {
+			name string
+			ty   uint32
+		}{{"idx", uint32(compValU32)}, {"ohms", uint32(compValU32)}}, false, 0)
+		addFn("reset-mcu", nil, false, 0)
+
+		tIdx := cb.emitType(ib.encode())
+		iIdx := cb.emitImportInstance("ube:hardware/mcu@0.2.0", tIdx)
+		for _, fnName := range []string{
+			"get-pin-snapshot", "get-mcu-status", "get-component-state",
+			"get-component-name-len", "get-component-name-word",
+			"get-warning-len", "get-warning-word",
+			"get-serial-count", "get-serial-line-len", "get-serial-line-word",
+			"toggle-button", "set-potentiometer", "set-led-resistor", "reset-mcu",
+		} {
+			compFuncs["ube:hardware/mcu@0.2.0#"+fnName] = cb.aliasCompFunc(iIdx, fnName)
+		}
 	}
 
 	// Emit canon resource.drop for any imported [resource-drop]* functions.

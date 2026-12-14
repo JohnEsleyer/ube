@@ -256,14 +256,25 @@ func (tc *Typechecker) checkStmt(stmt Stmt, env *TypeEnvironment) error {
 			}
 		}
 		if s.Op != "=" {
+			mixedIntegerOK := integerType(lhsT) && integerType(rhsT) &&
+				(s.Op == "<<=" || s.Op == ">>=" || s.Op == "&=" || s.Op == "|=" || s.Op == "^=")
 			if s.Op == "+=" && lhsT.String() == "string" && rhsT.String() == "string" {
 				// string concatenation via +=
 			} else if !integerType(lhsT) && lhsT.String() != "f32" && lhsT.String() != "f64" {
 				return fmt.Errorf("[%s] compound assignment operator '%s' requires numeric type, got '%s'", s.At, s.Op, lhsT)
 			} else {
-				if err := tc.assertCompat(lhsT, rhsT, s.At); err != nil {
-					return fmt.Errorf("[%s] type mismatch in compound assignment '%s': %w", s.At, s.Op, err)
+				// Bitwise and shift compound assignments accept integer
+				// operands of a different width; codegen normalises the
+				// narrower/wider operand. Arithmetic/float compounds still
+				// require matching types.
+				if !mixedIntegerOK {
+					if err := tc.assertCompat(lhsT, rhsT, s.At); err != nil {
+						return fmt.Errorf("[%s] type mismatch in compound assignment '%s': %w", s.At, s.Op, err)
+					}
 				}
+			}
+			if mixedIntegerOK {
+				return nil
 			}
 		}
 		if tr, isTrait := lhsT.(TraitType); isTrait {
@@ -286,6 +297,16 @@ func (tc *Typechecker) checkStmt(stmt Stmt, env *TypeEnvironment) error {
 				if env.ScopeDepth > vInfo.Depth && !vInfo.Type.IsFlat(env) {
 					if _, isPromote := s.RHS.(*PromoteExpr); !isPromote {
 						return fmt.Errorf("[%s] Safety Error: Outer slice mutation attempted within inner arena at line %d; use promote(...) to export data", s.At, s.At.Line)
+					}
+				}
+				if vInfo.Depth < env.ScopeDepth {
+					if _, isPromote := s.RHS.(*PromoteExpr); !isPromote {
+						if tc.containsArenaBackedStorage(rhsT, map[string]bool{}) {
+							return fmt.Errorf(
+								"[%s] cannot assign arena-allocated value to outer variable '%s' without promote()",
+								s.At, id,
+							)
+						}
 					}
 				}
 				if tc.hasLifetime(lhsT) && tc.exprDepth(s.RHS, env) > vInfo.Depth {
@@ -462,6 +483,7 @@ func (tc *Typechecker) checkStmt(stmt Stmt, env *TypeEnvironment) error {
 		}
 		if !s.IsArena && tc.canAutoArenaLoop(s.Body, env.LoopDepth+1, env) {
 			s.IsArena = true
+			tc.noteAutoArena("loop", s.At)
 		}
 		if s.IsArena && hasPromoteInBlock(s.Body) {
 			return fmt.Errorf("[%s] cannot use 'promote' inside an arena loop (loop iterations are reclaimed each iteration)", s.At)
@@ -495,6 +517,7 @@ func (tc *Typechecker) checkStmt(stmt Stmt, env *TypeEnvironment) error {
 		s.VarType = unwrappedType
 		if !s.IsArena && tc.canAutoArenaLoop(s.Body, env.LoopDepth+1, env) {
 			s.IsArena = true
+			tc.noteAutoArena("loop", s.At)
 		}
 		if s.IsArena && hasPromoteInBlock(s.Body) {
 			return fmt.Errorf("[%s] cannot use 'promote' inside an arena loop (loop iterations are reclaimed each iteration)", s.At)
@@ -553,6 +576,7 @@ func (tc *Typechecker) checkStmt(stmt Stmt, env *TypeEnvironment) error {
 		s.ItemType = elemT
 		if !s.IsArena && tc.canAutoArenaLoop(s.Body, env.LoopDepth+1, env) {
 			s.IsArena = true
+			tc.noteAutoArena("loop", s.At)
 		}
 		if s.IsArena && hasPromoteInBlock(s.Body) {
 			return fmt.Errorf("[%s] cannot use 'promote' inside an arena loop (loop iterations are reclaimed each iteration)", s.At)
@@ -929,6 +953,43 @@ func (tc *Typechecker) canAutoArenaLoop(body *BlockStmt, loopDepth int, env *Typ
 	return true
 }
 
+func escapesOuterRef(e Expr, loopDepth int, env *TypeEnvironment, tc *Typechecker) bool {
+	if e == nil {
+		return false
+	}
+	if root := variableRoot(e); root != "" {
+		if vi, found := env.LookupVar(root); found && vi.LoopDepth < loopDepth && tc.hasLifetime(vi.Type) {
+			return true
+		}
+	}
+	switch x := e.(type) {
+	case *CallExpr:
+		if mem, ok := x.Callee.(*MemberExpr); ok {
+			if escapesOuterRef(mem.Target, loopDepth, env, tc) {
+				return true
+			}
+		}
+		for _, a := range x.Args {
+			if escapesOuterRef(a, loopDepth, env, tc) {
+				return true
+			}
+		}
+	case *BinaryExpr:
+		return escapesOuterRef(x.Left, loopDepth, env, tc) || escapesOuterRef(x.Right, loopDepth, env, tc)
+	case *UnaryExpr:
+		return escapesOuterRef(x.Operand, loopDepth, env, tc)
+	case *CastExpr:
+		return escapesOuterRef(x.Expr, loopDepth, env, tc)
+	case *MoveExpr:
+		return escapesOuterRef(x.Value, loopDepth, env, tc)
+	case *IndexExpr:
+		return escapesOuterRef(x.Target, loopDepth, env, tc) || escapesOuterRef(x.Index, loopDepth, env, tc)
+	case *MemberExpr:
+		return escapesOuterRef(x.Target, loopDepth, env, tc)
+	}
+	return false
+}
+
 func (tc *Typechecker) loopBodyEscapes(body *BlockStmt, loopDepth int, env *TypeEnvironment) bool {
 	if body == nil {
 		return false
@@ -965,6 +1026,15 @@ func (tc *Typechecker) loopBodyEscapes(body *BlockStmt, loopDepth int, env *Type
 					}
 				}
 				for _, arg := range call.Args {
+					if inner, isMut := mutArgOperand(arg); isMut {
+						if root := variableRoot(inner); root != "" {
+							if info, found := env.LookupVar(root); found && info.LoopDepth < loopDepth {
+								if tc.containsArenaBackedStorage(info.Type, map[string]bool{}) {
+									return true
+								}
+							}
+						}
+					}
 					root := assignmentRoot(arg)
 					if root != "" {
 						if vi, found := env.LookupVar(root); found && vi.LoopDepth < loopDepth {
@@ -975,6 +1045,41 @@ func (tc *Typechecker) loopBodyEscapes(body *BlockStmt, loopDepth int, env *Type
 			}
 		case *ReturnStmt:
 			if s.Value != nil {
+				return true
+			}
+		case *LetStmt:
+			if s.Value != nil {
+				if escapesOuterRef(s.Value, loopDepth, env, tc) {
+					return true
+				}
+				if ife, ok := s.Value.(*IfExpr); ok {
+					if ife.Then != nil && tc.loopBodyEscapes(ife.Then, loopDepth, env) {
+						return true
+					}
+					if ife.Else != nil && tc.loopBodyEscapes(ife.Else, loopDepth, env) {
+						return true
+					}
+				}
+			}
+		case *DeferStmt:
+			if s.Call != nil && escapesOuterRef(s.Call, loopDepth, env, tc) {
+				return true
+			}
+		case *MatchStmt:
+			for _, arm := range s.Arms {
+				if blk, ok := arm.Body.(*BlockStmt); ok {
+					if tc.loopBodyEscapes(blk, loopDepth, env) {
+						return true
+					}
+				}
+			}
+		case *SelectStmt:
+			for _, c := range s.Cases {
+				if c.Body != nil && tc.loopBodyEscapes(c.Body, loopDepth, env) {
+					return true
+				}
+			}
+			if s.Default != nil && tc.loopBodyEscapes(s.Default, loopDepth, env) {
 				return true
 			}
 		case *SpawnStmt:
