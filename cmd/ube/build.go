@@ -64,7 +64,14 @@ func build(args []string) error {
 	})
 	if err != nil {
 		stopAnim()
-		return fmt.Errorf("failed to compile to WebAssembly: %w", enrichWITError(ast, err))
+		enriched := enrichWITError(ast, err)
+		if ai {
+			return fmt.Errorf("%s", formatDiagnosticAI(enriched))
+		}
+		if strings.HasPrefix(enriched.Error(), "[") || strings.HasPrefix(enriched.Error(), "error[UBE-") {
+			return enriched
+		}
+		return fmt.Errorf("failed to compile to WebAssembly: %w", enriched)
 	}
 
 	if dir := filepath.Dir(output); dir != "" && dir != "." {

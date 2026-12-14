@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-const version = "2.0.2"
+const version = "2.0.3"
 
 const (
 	colorReset      = "\x1b[0m"
@@ -55,6 +55,10 @@ func main() {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		} else {
 			fmt.Fprintln(os.Stderr, formatted)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "UBE-CODEGEN-") || strings.Contains(msg, "UBE-WASM-") || strings.Contains(msg, "internal compiler error") {
+			os.Exit(101)
 		}
 		os.Exit(1)
 	}

@@ -117,10 +117,11 @@ func (e *TypeEnvironment) updateVar(name string, update func(*VarInfo)) bool {
 }
 
 type Typechecker struct {
-	Global        *TypeEnvironment
-	Externs       map[string]bool
-	ModuleAliases map[string]string
-	arenaNotes    []string
+	Global           *TypeEnvironment
+	Externs          map[string]bool
+	ModuleAliases    map[string]string
+	fnAllocatesTier2 map[string]bool
+	arenaNotes       []string
 }
 
 // noteAutoArena records an implicit arena decision for --explain-arenas.
@@ -128,11 +129,17 @@ func (tc *Typechecker) noteAutoArena(kind string, at SourceLocation) {
 	tc.arenaNotes = append(tc.arenaNotes, fmt.Sprintf("%s at %s: body allocates; implicit arena scope inserted (values allocated here are invalid after this iteration)", kind, at))
 }
 
+// noteUnscopedLoopAlloc records an allocating loop that could not be auto-arenified.
+func (tc *Typechecker) noteUnscopedLoopAlloc(kind string, at SourceLocation) {
+	tc.arenaNotes = append(tc.arenaNotes, fmt.Sprintf("%s at %s: unscoped loop allocation (body allocates arena memory and mutates/returns outer state, so auto-arena was skipped; wrap scratch work in 'arena { ... }')", kind, at))
+}
+
 func NewTypechecker() *Typechecker {
 	tc := &Typechecker{
-		Global:        NewTypeEnvironment(nil),
-		Externs:       make(map[string]bool),
-		ModuleAliases: make(map[string]string),
+		Global:           NewTypeEnvironment(nil),
+		Externs:          make(map[string]bool),
+		ModuleAliases:    make(map[string]string),
+		fnAllocatesTier2: make(map[string]bool),
 	}
 	void := PrimitiveType{Name: "void"}
 	i32 := PrimitiveType{Name: "i32"}
@@ -582,6 +589,7 @@ func (tc *Typechecker) Check(prog *Program) error {
 	}
 
 	tc.computeEscapingParams(prog)
+	tc.computeAllocatingFuncs(prog)
 
 	for _, decl := range prog.Decls {
 		if fn, ok := decl.(*FnDecl); ok {

@@ -337,7 +337,7 @@ func (ctx *fnContext) compileWrappedSuccess(buf *bytes.Buffer, value Expr) error
 		valLocalType = valTypeF32
 	case "f64":
 		valLocalType = valTypeF64
-	case "i64":
+	case "i64", "u64":
 		valLocalType = valTypeI64
 	}
 	valLocal := ctx.allocLocal(valLocalType)
@@ -465,22 +465,8 @@ func (ctx *fnContext) compileStringBuilderNew(buf *bytes.Buffer, e *CallExpr) er
 	emitLocalSet(buf, capLocal)
 	buf.WriteByte(0x0b)
 
-	// dataLocal = align8(global0)
 	dataLocal := ctx.allocLocal(valTypeI32)
-	buf.WriteByte(0x23)
-	writeUleb128(buf, 0)
-	emitI32Const(buf, 7)
-	buf.WriteByte(0x6a)
-	emitI32Const(buf, -8)
-	buf.WriteByte(0x71)
-	emitLocalSet(buf, dataLocal)
-
-	// global0 = dataLocal + capLocal
-	emitLocalGet(buf, dataLocal)
-	emitLocalGet(buf, capLocal)
-	buf.WriteByte(0x6a)
-	buf.WriteByte(0x24)
-	writeUleb128(buf, 0)
+	ctx.emitAllocDyn(buf, capLocal, dataLocal)
 
 	// Allocate 12-byte StringBuilder header { buf: i32, len: i32, cap: i32 }
 	sbLocal := ctx.allocLocal(valTypeI32)

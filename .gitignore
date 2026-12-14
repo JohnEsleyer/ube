@@ -117,3 +117,6 @@ _external
 /_groot
 
 prompt.txt
+
+# Underscore-prefixed directories (local / scratch projects)
+_*/

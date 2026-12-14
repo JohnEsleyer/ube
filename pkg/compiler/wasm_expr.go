@@ -1223,7 +1223,7 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 			resWasm = valTypeF32
 		case "f64":
 			resWasm = valTypeF64
-		case "i64":
+		case "i64", "u64":
 			resWasm = valTypeI64
 		}
 
@@ -1362,7 +1362,7 @@ func (ctx *fnContext) compileExpr(buf *bytes.Buffer, expr Expr) error {
 									case "f64":
 										storeOp = 0x39
 										storeAl = 3
-									case "i64":
+									case "i64", "u64":
 										storeOp = 0x37
 										storeAl = 3
 									}

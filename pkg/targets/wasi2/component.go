@@ -219,6 +219,9 @@ type canonOptsSpec struct {
 
 var witLowerOpts = map[string]canonOptsSpec{
 	"ube:graphics/window@0.2.0#create-window":                                         {utf8: true, memory: true},
+	"ube:graphics/window@0.2.0#set-title":                                             {utf8: true, memory: true},
+	"ube:graphics/window@0.2.0#set-icon-rgba":                                         {memory: true, realloc: true},
+	"ube:graphics/window@0.2.0#set-icon-file":                                         {utf8: true, memory: true},
 	"ube:graphics/gpu@0.2.0#setup":                                                    {},
 	"ube:graphics/gpu@0.2.0#set-vertices":                                             {memory: true, realloc: true},
 	"ube:graphics/gpu@0.2.0#upload-texture":                                           {memory: true, realloc: true},
@@ -240,6 +243,7 @@ var witLowerOpts = map[string]canonOptsSpec{
 	"ube:graphics/assets3d@0.2.0#poll-hot-reload":                                     {},
 	"ube:graphics/manifest@0.2.0#manifest-width":                                      {},
 	"ube:graphics/manifest@0.2.0#manifest-height":                                     {},
+	"ube:graphics/manifest@0.2.0#manifest-title":                                      {utf8: true, memory: true, realloc: true},
 	"ube:graphics/input@0.2.0#is-key-down":                                            {},
 	"ube:graphics/input@0.2.0#is-mouse-down":                                          {},
 	"ube:graphics/input@0.2.0#mouse-x":                                                {},
@@ -1285,9 +1289,32 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 			{"title", uint32(compValString)},
 		}, false, 0))
 		ib.exportFunc("create-window", fnT)
+		setTitleFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{{"title", uint32(compValString)}}, false, 0))
+		ib.exportFunc("set-title", setTitleFnT)
+		listU8T := ib.addDefType([]byte{0x70, compValU8})
+		setIconRgbaFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{
+			{"width", uint32(compValU32)},
+			{"height", uint32(compValU32)},
+			{"rgba", uint32(listU8T)},
+		}, false, 0))
+		ib.exportFunc("set-icon-rgba", setIconRgbaFnT)
+		setIconFileFnT := ib.addDefType(encodeFuncType([]struct {
+			name string
+			ty   uint32
+		}{{"path", uint32(compValString)}}, true, uint32(compValBool)))
+		ib.exportFunc("set-icon-file", setIconFileFnT)
 		tIdx := cb.emitType(ib.encode())
 		iIdx := cb.emitImportInstance("ube:graphics/window@0.2.0", tIdx)
 		compFuncs["ube:graphics/window@0.2.0#create-window"] = cb.aliasCompFunc(iIdx, "create-window")
+		compFuncs["ube:graphics/window@0.2.0#set-title"] = cb.aliasCompFunc(iIdx, "set-title")
+		compFuncs["ube:graphics/window@0.2.0#set-icon-rgba"] = cb.aliasCompFunc(iIdx, "set-icon-rgba")
+		compFuncs["ube:graphics/window@0.2.0#set-icon-file"] = cb.aliasCompFunc(iIdx, "set-icon-file")
 	}
 
 	if neededMod["ube:graphics/gpu@0.2.0"] {
@@ -1522,11 +1549,14 @@ func buildWasi2Component(coreBytes []byte, parsed *parsedCoreModule) ([]byte, er
 		dimFnT := ib.addDefType(encodeFuncType(nil, true, uint32(compValU32)))
 		ib.exportFunc("manifest-width", dimFnT)
 		ib.exportFunc("manifest-height", dimFnT)
+		titleFnT := ib.addDefType(encodeFuncType(nil, true, uint32(compValString)))
+		ib.exportFunc("manifest-title", titleFnT)
 
 		tIdx := cb.emitType(ib.encode())
 		iIdx := cb.emitImportInstance("ube:graphics/manifest@0.2.0", tIdx)
 		compFuncs["ube:graphics/manifest@0.2.0#manifest-width"] = cb.aliasCompFunc(iIdx, "manifest-width")
 		compFuncs["ube:graphics/manifest@0.2.0#manifest-height"] = cb.aliasCompFunc(iIdx, "manifest-height")
+		compFuncs["ube:graphics/manifest@0.2.0#manifest-title"] = cb.aliasCompFunc(iIdx, "manifest-title")
 	}
 
 	if neededMod["ube:graphics/input@0.2.0"] {

@@ -481,9 +481,16 @@ func (tc *Typechecker) checkStmt(stmt Stmt, env *TypeEnvironment) error {
 		if err := tc.assertCompat(PrimitiveType{Name: "bool"}, condT, s.At); err != nil {
 			return err
 		}
-		if !s.IsArena && tc.canAutoArenaLoop(s.Body, env.LoopDepth+1, env) {
-			s.IsArena = true
-			tc.noteAutoArena("loop", s.At)
+		if !s.IsArena {
+			hasAlloc := tc.stmtHasTier2Alloc(s.Body, env) || tc.exprHasTier2Alloc(s.Cond, env)
+			if hasAlloc {
+				if !tc.loopBodyEscapes(s.Body, env.LoopDepth+1, env) && !tc.exprMutatesOuter(s.Cond, env.LoopDepth+1, env) && !hasPromoteInBlock(s.Body) {
+					s.IsArena = true
+					tc.noteAutoArena("loop", s.At)
+				} else {
+					tc.noteUnscopedLoopAlloc("loop", s.At)
+				}
+			}
 		}
 		if s.IsArena && hasPromoteInBlock(s.Body) {
 			return fmt.Errorf("[%s] cannot use 'promote' inside an arena loop (loop iterations are reclaimed each iteration)", s.At)
@@ -515,9 +522,16 @@ func (tc *Typechecker) checkStmt(stmt Stmt, env *TypeEnvironment) error {
 			return fmt.Errorf("[%s] while-let requires an optional type or channel recv(), got '%s'", s.At, cType)
 		}
 		s.VarType = unwrappedType
-		if !s.IsArena && tc.canAutoArenaLoop(s.Body, env.LoopDepth+1, env) {
-			s.IsArena = true
-			tc.noteAutoArena("loop", s.At)
+		if !s.IsArena {
+			hasAlloc := tc.stmtHasTier2Alloc(s.Body, env) || tc.exprHasTier2Alloc(s.Call, env)
+			if hasAlloc {
+				if !tc.loopBodyEscapes(s.Body, env.LoopDepth+1, env) && !tc.exprMutatesOuter(s.Call, env.LoopDepth+1, env) && !hasPromoteInBlock(s.Body) {
+					s.IsArena = true
+					tc.noteAutoArena("loop", s.At)
+				} else {
+					tc.noteUnscopedLoopAlloc("loop", s.At)
+				}
+			}
 		}
 		if s.IsArena && hasPromoteInBlock(s.Body) {
 			return fmt.Errorf("[%s] cannot use 'promote' inside an arena loop (loop iterations are reclaimed each iteration)", s.At)
@@ -574,9 +588,13 @@ func (tc *Typechecker) checkStmt(stmt Stmt, env *TypeEnvironment) error {
 		}
 		s.IterType = iterT
 		s.ItemType = elemT
-		if !s.IsArena && tc.canAutoArenaLoop(s.Body, env.LoopDepth+1, env) {
-			s.IsArena = true
-			tc.noteAutoArena("loop", s.At)
+		if !s.IsArena && tc.stmtHasTier2Alloc(s.Body, env) {
+			if !tc.loopBodyEscapes(s.Body, env.LoopDepth+1, env) && !hasPromoteInBlock(s.Body) {
+				s.IsArena = true
+				tc.noteAutoArena("loop", s.At)
+			} else {
+				tc.noteUnscopedLoopAlloc("loop", s.At)
+			}
 		}
 		if s.IsArena && hasPromoteInBlock(s.Body) {
 			return fmt.Errorf("[%s] cannot use 'promote' inside an arena loop (loop iterations are reclaimed each iteration)", s.At)
@@ -843,99 +861,386 @@ func hasPromoteInBlock(b *BlockStmt) bool {
 	return false
 }
 
-func exprHasTier2Alloc(expr Expr) bool {
+func (tc *Typechecker) computeAllocatingFuncs(prog *Program) {
+	tc.fnAllocatesTier2 = make(map[string]bool)
+	if prog == nil {
+		return
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, decl := range prog.Decls {
+			fn, ok := decl.(*FnDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			key := fn.Name
+			if fn.Receiver != nil {
+				key = fmt.Sprintf("%s.%s", fn.Receiver.Type, fn.Name)
+			}
+			if tc.fnAllocatesTier2[key] {
+				continue
+			}
+			prevMod := tc.Global.CurModule
+			mod := fn.Package
+			if mod == "" {
+				mod = tc.moduleOfFn(fn)
+			}
+			tc.Global.CurModule = mod
+			env := NewTypeEnvironment(tc.Global)
+			env.CurModule = mod
+			if fn.Receiver != nil {
+				env.Vars[fn.Receiver.Name] = VarInfo{Type: fn.Receiver.Type}
+			}
+			for _, p := range fn.Params {
+				env.Vars[p.Name] = VarInfo{Type: p.Type}
+			}
+			if tc.stmtHasTier2Alloc(fn.Body, env) {
+				tc.fnAllocatesTier2[key] = true
+				changed = true
+			}
+			tc.Global.CurModule = prevMod
+		}
+	}
+}
+
+func (tc *Typechecker) staticExprType(expr Expr, env *TypeEnvironment) UbeType {
+	if expr == nil {
+		return nil
+	}
+	switch e := expr.(type) {
+	case *LiteralExpr:
+		switch e.Type.(type) {
+		case UntypedIntType:
+			return PrimitiveType{Name: "i32"}
+		case UntypedFloatType:
+			return PrimitiveType{Name: "f32"}
+		}
+		return e.Type
+	case *InterpolatedStringExpr:
+		return StringType{}
+	case *IdentExpr:
+		if env != nil {
+			if v, ok := env.LookupVar(e.Name); ok {
+				return tc.resolveType(v.Type)
+			}
+		}
+		if e.Name == "StringBuilder" {
+			return StringBuilderType{}
+		}
+		canonical := tc.canonicalName(e.Name)
+		if _, ok := tc.Global.Enums[canonical]; ok {
+			return CustomType{Name: canonical}
+		}
+		if _, ok := tc.Global.Traits[canonical]; ok {
+			return TraitType{Name: canonical}
+		}
+	case *MoveExpr:
+		return tc.staticExprType(e.Value, env)
+	case *PromoteExpr:
+		return tc.staticExprType(e.Value, env)
+	case *UnaryExpr:
+		if e.Op == "mut" || e.Op == "-" || e.Op == "~" {
+			return tc.staticExprType(e.Operand, env)
+		}
+		if e.Op == "!" {
+			return PrimitiveType{Name: "bool"}
+		}
+	case *CastExpr:
+		return tc.resolveType(e.TargetType)
+	case *StructInitExpr:
+		return CustomType{Name: tc.canonicalName(e.Name)}
+	case *SliceInitExpr:
+		return SliceType{Elem: tc.resolveType(e.Elem)}
+	case *ArrayInitExpr:
+		return ArrayType{Elem: tc.resolveType(e.Elem), Size: e.Size}
+	case *MemberExpr:
+		if e.Member == "len" || e.Member == "cap" || e.Member == "ptr" {
+			return PrimitiveType{Name: "i32"}
+		}
+		tgt := e.TargetType
+		if tgt == nil {
+			tgt = tc.staticExprType(e.Target, env)
+		}
+		if tgt != nil {
+			tgt = tc.resolveType(tgt)
+			if ct, ok := tgt.(CustomType); ok {
+				matches := tc.findFieldMatches(ct.Name, e.Member, nil, map[string]bool{})
+				if len(matches) == 1 {
+					return tc.resolveType(matches[0].Field.Type)
+				}
+			}
+		}
+	case *IndexExpr:
+		tgt := e.TargetType
+		if tgt == nil {
+			tgt = tc.staticExprType(e.Target, env)
+		}
+		switch t := tgt.(type) {
+		case SliceType:
+			return tc.resolveType(t.Elem)
+		case ArrayType:
+			return tc.resolveType(t.Elem)
+		case StringType:
+			return PrimitiveType{Name: "u8"}
+		}
+	case *SliceSubExpr:
+		tgt := e.TargetType
+		if tgt == nil {
+			tgt = tc.staticExprType(e.Target, env)
+		}
+		switch t := tgt.(type) {
+		case StringType:
+			return StringType{}
+		case SliceType:
+			return t
+		case ArrayType:
+			return SliceType{Elem: tc.resolveType(t.Elem)}
+		}
+	case *CallExpr:
+		if mem, ok := e.Callee.(*MemberExpr); ok {
+			if id, ok := mem.Target.(*IdentExpr); ok {
+				if id.Name == "StringBuilder" && mem.Member == "new" {
+					return StringBuilderType{}
+				}
+				if id.Name == "string" && (mem.Member == "from_bytes" || mem.Member == "from_utf8") {
+					return ResultType{Ok: StringType{}, Err: StringType{}}
+				}
+				enumName := tc.canonicalName(id.Name)
+				if _, isEnum := tc.Global.Enums[enumName]; isEnum {
+					return CustomType{Name: enumName}
+				}
+			}
+			if mem.Member == "to_string" {
+				return StringType{}
+			}
+		}
+		if _, sig, ok := tc.lookupStaticCall(e, env); ok && sig.RetType != nil {
+			return tc.resolveType(sig.RetType)
+		}
+	case *TryExpr:
+		if res, ok := tc.staticExprType(e.Operand, env).(ResultType); ok {
+			return tc.resolveType(res.Ok)
+		}
+	case *OrElseExpr:
+		pt := e.PrimaryType
+		if pt == nil {
+			pt = tc.staticExprType(e.Primary, env)
+		}
+		switch t := pt.(type) {
+		case ResultType:
+			return tc.resolveType(t.Ok)
+		case OptionalType:
+			return tc.resolveType(t.Inner)
+		}
+	case *BinaryExpr:
+		if e.Type != nil {
+			return tc.resolveType(e.Type)
+		}
+		if e.Op == "+" {
+			lt := tc.staticExprType(e.Left, env)
+			if lt != nil && lt.String() == "string" {
+				return StringType{}
+			}
+			rt := tc.staticExprType(e.Right, env)
+			if rt != nil && rt.String() == "string" {
+				return StringType{}
+			}
+		}
+		return tc.staticExprType(e.Left, env)
+	}
+	return nil
+}
+
+func (tc *Typechecker) lookupStaticCall(call *CallExpr, env *TypeEnvironment) (string, FuncSignature, bool) {
+	if call == nil {
+		return "", FuncSignature{}, false
+	}
+	switch callee := call.Callee.(type) {
+	case *IdentExpr:
+		canonical := tc.canonicalName(callee.Name)
+		if sig, ok := tc.Global.Funcs[canonical]; ok {
+			return canonical, sig, true
+		}
+		for _, pkgName := range tc.ModuleAliases {
+			modKey := pkgName + "." + callee.Name
+			if sig, ok := tc.Global.Funcs[modKey]; ok {
+				return modKey, sig, true
+			}
+		}
+	case *MemberExpr:
+		if id, ok := callee.Target.(*IdentExpr); ok {
+			if key, sig, found := tc.lookupModuleMember(id.Name, callee.Member); found {
+				return key, sig, true
+			}
+		}
+		tgtT := call.ReceiverType
+		if tgtT == nil {
+			tgtT = tc.staticExprType(callee.Target, env)
+		}
+		if tgtT != nil {
+			tgtT = tc.resolveType(tgtT)
+			key := tgtT.String() + "." + callee.Member
+			if sig, ok := tc.Global.Funcs[key]; ok {
+				return key, sig, true
+			}
+			if ct, ok := tgtT.(CustomType); ok {
+				if _, owner, sig, found := tc.findEmbeddedMethod(ct.Name, callee.Member, nil, map[string]bool{}); found {
+					return owner + "." + callee.Member, sig, true
+				}
+			}
+		}
+	}
+	return "", FuncSignature{}, false
+}
+
+func (tc *Typechecker) exprHasTier2Alloc(expr Expr, env *TypeEnvironment) bool {
 	if expr == nil {
 		return false
 	}
 	switch e := expr.(type) {
-	case *InterpolatedStringExpr, *SliceInitExpr, *SliceSubExpr:
+	case *InterpolatedStringExpr, *SliceInitExpr, *SliceSubExpr,
+		*ArrayInitExpr, *ArrayToSliceExpr, *StructInitExpr,
+		*TupleExpr, *TraitCoerceExpr, *ErrorExpr:
 		return true
+	case *LiteralExpr:
+		return e.Val == "none"
 	case *BinaryExpr:
-		if e.Op == "+" && ((e.Type != nil && e.Type.String() == "string") || (e.OperandType != nil && e.OperandType.String() == "string")) {
-			return true
+		if e.Op == "+" {
+			if (e.Type != nil && e.Type.String() == "string") || (e.OperandType != nil && e.OperandType.String() == "string") {
+				return true
+			}
+			if lt := tc.staticExprType(e.Left, env); lt != nil && lt.String() == "string" {
+				return true
+			}
+			if rt := tc.staticExprType(e.Right, env); rt != nil && rt.String() == "string" {
+				return true
+			}
 		}
-		return exprHasTier2Alloc(e.Left) || exprHasTier2Alloc(e.Right)
+		return tc.exprHasTier2Alloc(e.Left, env) || tc.exprHasTier2Alloc(e.Right, env)
 	case *UnaryExpr:
-		return exprHasTier2Alloc(e.Operand)
+		return tc.exprHasTier2Alloc(e.Operand, env)
+	case *MoveExpr:
+		return tc.exprHasTier2Alloc(e.Value, env)
+	case *PromoteExpr:
+		return tc.exprHasTier2Alloc(e.Value, env)
+	case *CastExpr:
+		return tc.exprHasTier2Alloc(e.Expr, env)
+	case *IfExpr:
+		return tc.exprHasTier2Alloc(e.Cond, env) || tc.stmtHasTier2Alloc(e.Then, env) || tc.stmtHasTier2Alloc(e.Else, env)
 	case *CallExpr:
 		if id, ok := e.Callee.(*IdentExpr); ok {
-			if id.Name == "int_to_str" || id.Name == "float_to_str" || id.Name == "f64_to_str" || id.Name == "f32_to_str" {
+			switch id.Name {
+			case "int_to_str", "float_to_str", "f64_to_str", "f32_to_str", "format",
+				"os_args", "os_environ", "read_file", "str_replace", "str_split", "str_trim",
+				"path_join", "dir_list", "env_get":
 				return true
 			}
 		}
 		if mem, ok := e.Callee.(*MemberExpr); ok {
-			if mem.Member == "to_string" || mem.Member == "read_to_string" {
+			if id, ok := mem.Target.(*IdentExpr); ok {
+				if id.Name == "StringBuilder" && mem.Member == "new" {
+					return true
+				}
+				if id.Name == "string" && (mem.Member == "from_bytes" || mem.Member == "from_utf8") {
+					return true
+				}
+				enumName := tc.canonicalName(id.Name)
+				if _, isEnum := tc.Global.Enums[enumName]; isEnum {
+					return true
+				}
+			}
+			switch mem.Member {
+			case "to_string", "read_to_string", "read_all",
+				"append", "append_str", "append_int", "append_i64", "append_char", "append_bool",
+				"bytes", "as_bytes", "trim", "split", "pop", "get", "recv":
+				return true
+			}
+			if tc.exprHasTier2Alloc(mem.Target, env) {
+				return true
+			}
+		}
+		if key, _, found := tc.lookupStaticCall(e, env); found {
+			if tc.fnAllocatesTier2[key] {
 				return true
 			}
 		}
 		for _, arg := range e.Args {
-			if exprHasTier2Alloc(arg) {
+			if tc.exprHasTier2Alloc(arg, env) {
 				return true
 			}
 		}
 	case *MemberExpr:
-		return exprHasTier2Alloc(e.Target)
+		return tc.exprHasTier2Alloc(e.Target, env)
 	case *IndexExpr:
-		return exprHasTier2Alloc(e.Target) || exprHasTier2Alloc(e.Index)
-	case *StructInitExpr:
-		for _, f := range e.Fields {
-			if exprHasTier2Alloc(f.Val) {
-				return true
-			}
-		}
-	case *TupleExpr:
-		for _, el := range e.Elems {
-			if exprHasTier2Alloc(el) {
-				return true
-			}
-		}
-	case *ArrayInitExpr:
-		for _, el := range e.Elements {
-			if exprHasTier2Alloc(el) {
-				return true
-			}
-		}
+		return tc.exprHasTier2Alloc(e.Target, env) || tc.exprHasTier2Alloc(e.Index, env)
 	case *TryExpr:
-		return exprHasTier2Alloc(e.Operand)
+		return tc.exprHasTier2Alloc(e.Operand, env)
 	case *OrElseExpr:
-		return exprHasTier2Alloc(e.Primary) || exprHasTier2Alloc(e.Fallback)
+		return tc.exprHasTier2Alloc(e.Primary, env) || tc.exprHasTier2Alloc(e.Fallback, env)
 	}
 	return false
 }
 
-func stmtHasTier2Alloc(stmt Stmt) bool {
+func (tc *Typechecker) stmtHasTier2Alloc(stmt Stmt, env *TypeEnvironment) bool {
 	if stmt == nil {
 		return false
 	}
 	switch s := stmt.(type) {
 	case *BlockStmt:
+		bEnv := childTypeEnvironment(env)
 		for _, st := range s.Stmts {
-			if stmtHasTier2Alloc(st) {
+			if tc.stmtHasTier2Alloc(st, bEnv) {
 				return true
 			}
 		}
 	case *LetStmt:
-		return exprHasTier2Alloc(s.Value)
+		if tc.exprHasTier2Alloc(s.Value, env) {
+			return true
+		}
+		t := s.Type
+		if t == nil {
+			t = s.ValueType
+		}
+		if t == nil {
+			t = tc.staticExprType(s.Value, env)
+		}
+		if t != nil && env != nil && s.Name != "" {
+			env.Vars[s.Name] = VarInfo{Type: tc.resolveType(t)}
+		}
 	case *AssignStmt:
-		return exprHasTier2Alloc(s.RHS)
+		return tc.exprHasTier2Alloc(s.LHS, env) || tc.exprHasTier2Alloc(s.RHS, env)
 	case *ExprStmt:
-		return exprHasTier2Alloc(s.Expr)
+		return tc.exprHasTier2Alloc(s.Expr, env)
+	case *ReturnStmt:
+		return tc.exprHasTier2Alloc(s.Value, env)
+	case *DeferStmt:
+		return tc.exprHasTier2Alloc(s.Call, env)
 	case *IfStmt:
-		return exprHasTier2Alloc(s.Cond) || stmtHasTier2Alloc(s.Then) || stmtHasTier2Alloc(s.Else)
+		return tc.exprHasTier2Alloc(s.Cond, env) || tc.stmtHasTier2Alloc(s.Then, env) || tc.stmtHasTier2Alloc(s.Else, env)
 	case *IfLetStmt:
-		return exprHasTier2Alloc(s.Expr) || stmtHasTier2Alloc(s.Then) || stmtHasTier2Alloc(s.Else)
+		return tc.exprHasTier2Alloc(s.Expr, env) || tc.stmtHasTier2Alloc(s.Then, env) || tc.stmtHasTier2Alloc(s.Else, env)
 	case *WhileStmt:
-		return exprHasTier2Alloc(s.Cond) || stmtHasTier2Alloc(s.Body)
+		return tc.exprHasTier2Alloc(s.Cond, env) || tc.stmtHasTier2Alloc(s.Body, env)
 	case *WhileLetStmt:
-		return exprHasTier2Alloc(s.Call) || stmtHasTier2Alloc(s.Body)
+		return tc.exprHasTier2Alloc(s.Call, env) || tc.stmtHasTier2Alloc(s.Body, env)
 	case *ForStmt:
-		return exprHasTier2Alloc(s.Iter) || stmtHasTier2Alloc(s.Body)
+		return tc.exprHasTier2Alloc(s.Iter, env) || tc.stmtHasTier2Alloc(s.Body, env)
 	case *MatchStmt:
+		if tc.exprHasTier2Alloc(s.Expr, env) {
+			return true
+		}
 		for _, arm := range s.Arms {
-			if stmtHasTier2Alloc(arm.Body) {
+			if tc.stmtHasTier2Alloc(arm.Body, env) {
 				return true
 			}
 		}
+	case *SelectStmt:
+		for _, c := range s.Cases {
+			if tc.exprHasTier2Alloc(c.Chan, env) || tc.stmtHasTier2Alloc(c.Body, env) {
+				return true
+			}
+		}
+		return tc.stmtHasTier2Alloc(s.Default, env)
 	}
 	return false
 }
@@ -944,7 +1249,10 @@ func (tc *Typechecker) canAutoArenaLoop(body *BlockStmt, loopDepth int, env *Typ
 	if body == nil || len(body.Stmts) == 0 {
 		return false
 	}
-	if !stmtHasTier2Alloc(body) {
+	if !tc.stmtHasTier2Alloc(body, env) {
+		return false
+	}
+	if hasPromoteInBlock(body) {
 		return false
 	}
 	if tc.loopBodyEscapes(body, loopDepth, env) {
@@ -953,39 +1261,207 @@ func (tc *Typechecker) canAutoArenaLoop(body *BlockStmt, loopDepth int, env *Typ
 	return true
 }
 
-func escapesOuterRef(e Expr, loopDepth int, env *TypeEnvironment, tc *Typechecker) bool {
-	if e == nil {
+func (tc *Typechecker) exprMutatesOuter(expr Expr, loopDepth int, env *TypeEnvironment) bool {
+	if expr == nil {
 		return false
 	}
-	if root := variableRoot(e); root != "" {
-		if vi, found := env.LookupVar(root); found && vi.LoopDepth < loopDepth && tc.hasLifetime(vi.Type) {
-			return true
-		}
-	}
-	switch x := e.(type) {
+	switch e := expr.(type) {
 	case *CallExpr:
-		if mem, ok := x.Callee.(*MemberExpr); ok {
-			if escapesOuterRef(mem.Target, loopDepth, env, tc) {
+		_, sig, sigFound := tc.lookupStaticCall(e, env)
+		if mem, isMem := e.Callee.(*MemberExpr); isMem {
+			if tc.exprMutatesOuter(mem.Target, loopDepth, env) {
 				return true
 			}
+			if root := assignmentRoot(mem.Target); root != "" {
+				if vi, found := env.LookupVar(root); found && vi.LoopDepth < loopDepth {
+					tgtT := tc.staticExprType(mem.Target, env)
+					if tgtT == nil {
+						tgtT = vi.Type
+					}
+					switch tt := tgtT.(type) {
+					case PoolType:
+						if mem.Member == "spawn" && tc.containsArenaBackedStorage(tt.Elem, map[string]bool{}) {
+							return true
+						}
+					case SliceType:
+						switch mem.Member {
+						case "push", "resize", "clear", "reserve", "pop":
+							return true
+						}
+					case StringBuilderType:
+						switch mem.Member {
+						case "append", "append_str", "append_int", "append_i64", "append_char", "append_bool":
+							return true
+						}
+					case TraitType:
+						if tc.containsArenaBackedStorage(vi.Type, map[string]bool{}) {
+							return true
+						}
+					default:
+						if sigFound && sig.ReceiverMut && tc.containsArenaBackedStorage(vi.Type, map[string]bool{}) {
+							return true
+						}
+					}
+				}
+			}
 		}
-		for _, a := range x.Args {
-			if escapesOuterRef(a, loopDepth, env, tc) {
+		for i, arg := range e.Args {
+			if tc.exprMutatesOuter(arg, loopDepth, env) {
 				return true
+			}
+			inner, isMut := mutArgOperand(arg)
+			paramIsMut := sigFound && i < len(sig.Params) && sig.Params[i].IsMut
+			if isMut || paramIsMut {
+				if root := assignmentRoot(inner); root != "" {
+					if info, found := env.LookupVar(root); found && info.LoopDepth < loopDepth {
+						if tc.containsArenaBackedStorage(info.Type, map[string]bool{}) {
+							return true
+						}
+					}
+				}
 			}
 		}
 	case *BinaryExpr:
-		return escapesOuterRef(x.Left, loopDepth, env, tc) || escapesOuterRef(x.Right, loopDepth, env, tc)
+		return tc.exprMutatesOuter(e.Left, loopDepth, env) || tc.exprMutatesOuter(e.Right, loopDepth, env)
 	case *UnaryExpr:
-		return escapesOuterRef(x.Operand, loopDepth, env, tc)
+		return tc.exprMutatesOuter(e.Operand, loopDepth, env)
 	case *CastExpr:
-		return escapesOuterRef(x.Expr, loopDepth, env, tc)
+		return tc.exprMutatesOuter(e.Expr, loopDepth, env)
 	case *MoveExpr:
-		return escapesOuterRef(x.Value, loopDepth, env, tc)
-	case *IndexExpr:
-		return escapesOuterRef(x.Target, loopDepth, env, tc) || escapesOuterRef(x.Index, loopDepth, env, tc)
+		return tc.exprMutatesOuter(e.Value, loopDepth, env)
+	case *PromoteExpr:
+		return tc.exprMutatesOuter(e.Value, loopDepth, env)
 	case *MemberExpr:
-		return escapesOuterRef(x.Target, loopDepth, env, tc)
+		return tc.exprMutatesOuter(e.Target, loopDepth, env)
+	case *IndexExpr:
+		return tc.exprMutatesOuter(e.Target, loopDepth, env) || tc.exprMutatesOuter(e.Index, loopDepth, env)
+	case *SliceSubExpr:
+		return tc.exprMutatesOuter(e.Target, loopDepth, env) || tc.exprMutatesOuter(e.Start, loopDepth, env) || tc.exprMutatesOuter(e.End, loopDepth, env)
+	case *StructInitExpr:
+		for _, f := range e.Fields {
+			if tc.exprMutatesOuter(f.Val, loopDepth, env) {
+				return true
+			}
+		}
+	case *SliceInitExpr:
+		for _, el := range e.Elements {
+			if tc.exprMutatesOuter(el, loopDepth, env) {
+				return true
+			}
+		}
+	case *ArrayInitExpr:
+		for _, el := range e.Elements {
+			if tc.exprMutatesOuter(el, loopDepth, env) {
+				return true
+			}
+		}
+	case *TupleExpr:
+		for _, el := range e.Elems {
+			if tc.exprMutatesOuter(el, loopDepth, env) {
+				return true
+			}
+		}
+	case *InterpolatedStringExpr:
+		for _, p := range e.Parts {
+			if tc.exprMutatesOuter(p, loopDepth, env) {
+				return true
+			}
+		}
+	case *TryExpr:
+		return tc.exprMutatesOuter(e.Operand, loopDepth, env)
+	case *OrElseExpr:
+		return tc.exprMutatesOuter(e.Primary, loopDepth, env) || tc.exprMutatesOuter(e.Fallback, loopDepth, env)
+	case *ErrorExpr:
+		return tc.exprMutatesOuter(e.Arg, loopDepth, env)
+	case *IfExpr:
+		return tc.exprMutatesOuter(e.Cond, loopDepth, env) || tc.loopBodyEscapes(e.Then, loopDepth, env) || tc.loopBodyEscapes(e.Else, loopDepth, env)
+	}
+	return false
+}
+
+func (tc *Typechecker) stmtEscapesLoop(stmt Stmt, loopDepth int, env *TypeEnvironment) bool {
+	if stmt == nil {
+		return false
+	}
+	switch s := stmt.(type) {
+	case *BlockStmt:
+		return tc.loopBodyEscapes(s, loopDepth, env)
+	case *AssignStmt:
+		if tc.exprMutatesOuter(s.LHS, loopDepth, env) || tc.exprMutatesOuter(s.RHS, loopDepth, env) {
+			return true
+		}
+		if root := assignmentRoot(s.LHS); root != "" {
+			if vi, found := env.LookupVar(root); found && vi.LoopDepth < loopDepth {
+				lhsT := s.LHSType
+				if lhsT == nil {
+					lhsT = tc.staticExprType(s.LHS, env)
+				}
+				if lhsT == nil {
+					lhsT = vi.Type
+				}
+				if tc.hasLifetime(vi.Type) && tc.containsArenaBackedStorage(lhsT, map[string]bool{}) {
+					return true
+				}
+			}
+		}
+	case *ExprStmt:
+		return tc.exprMutatesOuter(s.Expr, loopDepth, env)
+	case *ReturnStmt:
+		if s.Value != nil {
+			return true
+		}
+	case *LetStmt:
+		return tc.exprMutatesOuter(s.Value, loopDepth, env)
+	case *DeferStmt:
+		return tc.exprMutatesOuter(s.Call, loopDepth, env)
+	case *MatchStmt:
+		if tc.exprMutatesOuter(s.Expr, loopDepth, env) {
+			return true
+		}
+		for _, arm := range s.Arms {
+			if tc.stmtEscapesLoop(arm.Body, loopDepth, env) {
+				return true
+			}
+		}
+	case *SelectStmt:
+		for _, c := range s.Cases {
+			if tc.exprMutatesOuter(c.Chan, loopDepth, env) || tc.loopBodyEscapes(c.Body, loopDepth, env) {
+				return true
+			}
+		}
+		if s.Default != nil && tc.loopBodyEscapes(s.Default, loopDepth, env) {
+			return true
+		}
+	case *SpawnStmt:
+		return true
+	case *ArenaStmt:
+		return true
+	case *IfStmt:
+		if tc.exprMutatesOuter(s.Cond, loopDepth, env) {
+			return true
+		}
+		if tc.loopBodyEscapes(s.Then, loopDepth, env) {
+			return true
+		}
+		if s.Else != nil && tc.stmtEscapesLoop(s.Else, loopDepth, env) {
+			return true
+		}
+	case *IfLetStmt:
+		if tc.exprMutatesOuter(s.Expr, loopDepth, env) {
+			return true
+		}
+		if tc.loopBodyEscapes(s.Then, loopDepth, env) {
+			return true
+		}
+		if s.Else != nil && tc.stmtEscapesLoop(s.Else, loopDepth, env) {
+			return true
+		}
+	case *ForStmt:
+		return tc.exprMutatesOuter(s.Iter, loopDepth, env) || tc.loopBodyEscapes(s.Body, loopDepth, env)
+	case *WhileStmt:
+		return tc.exprMutatesOuter(s.Cond, loopDepth, env) || tc.loopBodyEscapes(s.Body, loopDepth, env)
+	case *WhileLetStmt:
+		return tc.exprMutatesOuter(s.Call, loopDepth, env) || tc.loopBodyEscapes(s.Body, loopDepth, env)
 	}
 	return false
 }
@@ -995,127 +1471,8 @@ func (tc *Typechecker) loopBodyEscapes(body *BlockStmt, loopDepth int, env *Type
 		return false
 	}
 	for _, stmt := range body.Stmts {
-		switch s := stmt.(type) {
-		case *BlockStmt:
-			if tc.loopBodyEscapes(s, loopDepth, env) {
-				return true
-			}
-		case *AssignStmt:
-			root := assignmentRoot(s.LHS)
-			if root != "" {
-				if vi, found := env.LookupVar(root); found {
-					if vi.LoopDepth < loopDepth {
-						// Only variables that can hold arena allocations (slices, strings, aggregates)
-						// are treated as escaping mutations. Scalar primitives (integers, floats, bools)
-						// do not allocate in or retain references to arena memory.
-						if !tc.hasLifetime(vi.Type) {
-							continue
-						}
-						return true
-					}
-				}
-			}
-		case *ExprStmt:
-			if call, ok := s.Expr.(*CallExpr); ok {
-				if mem, isMem := call.Callee.(*MemberExpr); isMem {
-					root := assignmentRoot(mem.Target)
-					if root != "" {
-						if vi, found := env.LookupVar(root); found && vi.LoopDepth < loopDepth {
-							return true
-						}
-					}
-				}
-				for _, arg := range call.Args {
-					if inner, isMut := mutArgOperand(arg); isMut {
-						if root := variableRoot(inner); root != "" {
-							if info, found := env.LookupVar(root); found && info.LoopDepth < loopDepth {
-								if tc.containsArenaBackedStorage(info.Type, map[string]bool{}) {
-									return true
-								}
-							}
-						}
-					}
-					root := assignmentRoot(arg)
-					if root != "" {
-						if vi, found := env.LookupVar(root); found && vi.LoopDepth < loopDepth {
-							return true
-						}
-					}
-				}
-			}
-		case *ReturnStmt:
-			if s.Value != nil {
-				return true
-			}
-		case *LetStmt:
-			if s.Value != nil {
-				if escapesOuterRef(s.Value, loopDepth, env, tc) {
-					return true
-				}
-				if ife, ok := s.Value.(*IfExpr); ok {
-					if ife.Then != nil && tc.loopBodyEscapes(ife.Then, loopDepth, env) {
-						return true
-					}
-					if ife.Else != nil && tc.loopBodyEscapes(ife.Else, loopDepth, env) {
-						return true
-					}
-				}
-			}
-		case *DeferStmt:
-			if s.Call != nil && escapesOuterRef(s.Call, loopDepth, env, tc) {
-				return true
-			}
-		case *MatchStmt:
-			for _, arm := range s.Arms {
-				if blk, ok := arm.Body.(*BlockStmt); ok {
-					if tc.loopBodyEscapes(blk, loopDepth, env) {
-						return true
-					}
-				}
-			}
-		case *SelectStmt:
-			for _, c := range s.Cases {
-				if c.Body != nil && tc.loopBodyEscapes(c.Body, loopDepth, env) {
-					return true
-				}
-			}
-			if s.Default != nil && tc.loopBodyEscapes(s.Default, loopDepth, env) {
-				return true
-			}
-		case *SpawnStmt:
+		if tc.stmtEscapesLoop(stmt, loopDepth, env) {
 			return true
-		case *ArenaStmt:
-			return true
-		case *IfStmt:
-			if s.Then != nil && tc.loopBodyEscapes(s.Then, loopDepth, env) {
-				return true
-			}
-			if s.Else != nil {
-				if blk, ok := s.Else.(*BlockStmt); ok && tc.loopBodyEscapes(blk, loopDepth, env) {
-					return true
-				}
-			}
-		case *IfLetStmt:
-			if s.Then != nil && tc.loopBodyEscapes(s.Then, loopDepth, env) {
-				return true
-			}
-			if s.Else != nil {
-				if blk, ok := s.Else.(*BlockStmt); ok && tc.loopBodyEscapes(blk, loopDepth, env) {
-					return true
-				}
-			}
-		case *ForStmt:
-			if tc.loopBodyEscapes(s.Body, loopDepth, env) {
-				return true
-			}
-		case *WhileStmt:
-			if tc.loopBodyEscapes(s.Body, loopDepth, env) {
-				return true
-			}
-		case *WhileLetStmt:
-			if tc.loopBodyEscapes(s.Body, loopDepth, env) {
-				return true
-			}
 		}
 	}
 	return false

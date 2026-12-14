@@ -60,6 +60,10 @@ func (a cabiABI) Exports() []compiler.ExportSpec {
 // Backed directly by Ube's regional bump allocator (Global 0).
 func (a cabiABI) buildCabiReallocFunc(e *compiler.WasmEmitter) []byte {
 	var body bytes.Buffer
+	growIdx := uint32(0)
+	if e != nil {
+		growIdx = e.FnIndex("__ube_grow_memory")
+	}
 
 	// if new_size == 0 { return orig_ptr }
 	compiler.EmitLocalGet(&body, 3)
@@ -103,6 +107,13 @@ func (a cabiABI) buildCabiReallocFunc(e *compiler.WasmEmitter) []byte {
 	body.WriteByte(0x71)
 	compiler.EmitLocalSet(&body, 4)
 
+	if growIdx > 0 {
+		compiler.EmitLocalGet(&body, 4)
+		compiler.EmitLocalGet(&body, 3)
+		body.WriteByte(0x6a)
+		compiler.EmitCallIdx(&body, growIdx)
+	}
+
 	// global0 = aligned_ptr + new_size
 	compiler.EmitLocalGet(&body, 4)
 	compiler.EmitLocalGet(&body, 3)
@@ -124,7 +135,7 @@ func (a cabiABI) buildCabiReallocFunc(e *compiler.WasmEmitter) []byte {
 	body.WriteByte(0x0f)
 	body.WriteByte(0x0b)
 
-	// if orig_ptr + orig_size == global0 { global0 = orig_ptr + new_size; return orig_ptr }
+	// if orig_ptr + orig_size == global0 { grow; global0 = orig_ptr + new_size; return orig_ptr }
 	compiler.EmitLocalGet(&body, 0)
 	compiler.EmitLocalGet(&body, 1)
 	body.WriteByte(0x6a)
@@ -133,6 +144,12 @@ func (a cabiABI) buildCabiReallocFunc(e *compiler.WasmEmitter) []byte {
 	body.WriteByte(0x46)
 	body.WriteByte(0x04)
 	body.WriteByte(compiler.ValTypeVoid)
+	if growIdx > 0 {
+		compiler.EmitLocalGet(&body, 0)
+		compiler.EmitLocalGet(&body, 3)
+		body.WriteByte(0x6a)
+		compiler.EmitCallIdx(&body, growIdx)
+	}
 	compiler.EmitLocalGet(&body, 0)
 	compiler.EmitLocalGet(&body, 3)
 	body.WriteByte(0x6a)
@@ -152,6 +169,13 @@ func (a cabiABI) buildCabiReallocFunc(e *compiler.WasmEmitter) []byte {
 	body.WriteByte(0x73)
 	body.WriteByte(0x71)
 	compiler.EmitLocalSet(&body, 4)
+
+	if growIdx > 0 {
+		compiler.EmitLocalGet(&body, 4)
+		compiler.EmitLocalGet(&body, 3)
+		body.WriteByte(0x6a)
+		compiler.EmitCallIdx(&body, growIdx)
+	}
 
 	compiler.EmitLocalGet(&body, 4)
 	compiler.EmitLocalGet(&body, 3)

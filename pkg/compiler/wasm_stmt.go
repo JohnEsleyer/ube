@@ -118,9 +118,13 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 				if opType == "" {
 					opType = ctx.inferExprType(s.RHS)
 				}
-				emitWidthCoercion(buf, opType, ctx.inferExprType(s.RHS))
-				if err := emitCompoundOp(buf, s.Op, opType); err != nil {
-					return err
+				if s.Op == "+=" && opType == "string" {
+					emitRawCall(buf, ctx.emitter.fnIndices["__str_concat"])
+				} else {
+					emitWidthCoercion(buf, opType, ctx.inferExprType(s.RHS))
+					if err := emitCompoundOp(buf, s.Op, opType); err != nil {
+						return err
+					}
 				}
 			} else {
 				if err := ctx.compileExpr(buf, s.RHS); err != nil {
@@ -163,9 +167,13 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 				if opType == "" {
 					opType = ctx.inferExprType(s.RHS)
 				}
-				emitWidthCoercion(buf, opType, ctx.inferExprType(s.RHS))
-				if err := emitCompoundOp(buf, s.Op, opType); err != nil {
-					return err
+				if s.Op == "+=" && opType == "string" {
+					emitRawCall(buf, ctx.emitter.fnIndices["__str_concat"])
+				} else {
+					emitWidthCoercion(buf, opType, ctx.inferExprType(s.RHS))
+					if err := emitCompoundOp(buf, s.Op, opType); err != nil {
+						return err
+					}
 				}
 			} else if ctx.isInlineAggregate(fieldType) {
 				// mem.copy(base+offset, src_ptr, sizeofInline).
@@ -200,11 +208,12 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 			addrLocal := ctx.allocLocal(valTypeI32)
 			idxLocal := ctx.allocLocal(valTypeI32)
 			width := int32(4)
+			loadOp := byte(0x28)
 			storeOp := byte(0x36)
 			align := uint32(2)
 
 			if st, isSlice := idx.TargetType.(SliceType); isSlice {
-				width, _, storeOp, align = sliceElemInfo(st.Elem)
+				width, loadOp, storeOp, align = sliceElemInfo(st.Elem)
 				targetLocal := ctx.allocLocal(valTypeI32)
 				if err := ctx.compileExpr(buf, idx.Target); err != nil {
 					return err
@@ -226,7 +235,7 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 				emitI32Load(buf, 0, 2)
 				emitRawGetLocal(buf, idxLocal)
 			} else if at, isArr := idx.TargetType.(ArrayType); isArr {
-				width, _, storeOp, align = sliceElemInfo(at.Elem)
+				width, loadOp, storeOp, align = sliceElemInfo(at.Elem)
 				targetLocal := ctx.allocLocal(valTypeI32)
 				if err := ctx.compileExpr(buf, idx.Target); err != nil {
 					return err
@@ -258,8 +267,31 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 
 			ctx.ir.GetLocal(addrLocal)
 			ctx.ir.FlushToBuffer(buf)
-			if err := ctx.compileExpr(buf, s.RHS); err != nil {
-				return err
+			if s.Op != "=" {
+				ctx.ir.GetLocal(addrLocal)
+				ctx.ir.FlushToBuffer(buf)
+				buf.WriteByte(loadOp)
+				writeUleb128(buf, align)
+				writeUleb128(buf, 0)
+				if err := ctx.compileExpr(buf, s.RHS); err != nil {
+					return err
+				}
+				opType := ctx.inferExprType(s.LHS)
+				if opType == "" {
+					opType = ctx.inferExprType(s.RHS)
+				}
+				if s.Op == "+=" && opType == "string" {
+					emitRawCall(buf, ctx.emitter.fnIndices["__str_concat"])
+				} else {
+					emitWidthCoercion(buf, opType, ctx.inferExprType(s.RHS))
+					if err := emitCompoundOp(buf, s.Op, opType); err != nil {
+						return err
+					}
+				}
+			} else {
+				if err := ctx.compileExpr(buf, s.RHS); err != nil {
+					return err
+				}
 			}
 			buf.WriteByte(storeOp)
 			writeUleb128(buf, align)
@@ -403,8 +435,17 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 			ctx.currentScopeID = loopID
 		}
 
+		if s.IsArena {
+			ctx.arenaUnwindLocals = append(ctx.arenaUnwindLocals, savedArenaLocal)
+		}
 		if err := ctx.compileBlock(buf, s.Body); err != nil {
+			if s.IsArena && len(ctx.arenaUnwindLocals) > 0 {
+				ctx.arenaUnwindLocals = ctx.arenaUnwindLocals[:len(ctx.arenaUnwindLocals)-1]
+			}
 			return err
+		}
+		if s.IsArena && len(ctx.arenaUnwindLocals) > 0 {
+			ctx.arenaUnwindLocals = ctx.arenaUnwindLocals[:len(ctx.arenaUnwindLocals)-1]
 		}
 
 		if s.IsArena {
@@ -527,11 +568,20 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 			ctx.loopBreakDepths = append(ctx.loopBreakDepths, breakDepth)
 			ctx.loopContinueDepths = append(ctx.loopContinueDepths, continueDepth)
 			ctx.loopDeferDepths = append(ctx.loopDeferDepths, len(ctx.deferScopes))
+			if s.IsArena {
+				ctx.arenaUnwindLocals = append(ctx.arenaUnwindLocals, savedArenaLocal)
+			}
 
 			if err := ctx.compileBlock(buf, s.Body); err != nil {
+				if s.IsArena && len(ctx.arenaUnwindLocals) > 0 {
+					ctx.arenaUnwindLocals = ctx.arenaUnwindLocals[:len(ctx.arenaUnwindLocals)-1]
+				}
 				return err
 			}
 
+			if s.IsArena && len(ctx.arenaUnwindLocals) > 0 {
+				ctx.arenaUnwindLocals = ctx.arenaUnwindLocals[:len(ctx.arenaUnwindLocals)-1]
+			}
 			ctx.loopBreakDepths = ctx.loopBreakDepths[:len(ctx.loopBreakDepths)-1]
 			ctx.loopContinueDepths = ctx.loopContinueDepths[:len(ctx.loopContinueDepths)-1]
 			ctx.loopDeferDepths = ctx.loopDeferDepths[:len(ctx.loopDeferDepths)-1]
@@ -686,11 +736,20 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 			ctx.loopBreakDepths = append(ctx.loopBreakDepths, breakDepth)
 			ctx.loopContinueDepths = append(ctx.loopContinueDepths, continueDepth)
 			ctx.loopDeferDepths = append(ctx.loopDeferDepths, len(ctx.deferScopes))
+			if s.IsArena {
+				ctx.arenaUnwindLocals = append(ctx.arenaUnwindLocals, savedArenaLocal)
+			}
 
 			if err := ctx.compileBlock(buf, s.Body); err != nil {
+				if s.IsArena && len(ctx.arenaUnwindLocals) > 0 {
+					ctx.arenaUnwindLocals = ctx.arenaUnwindLocals[:len(ctx.arenaUnwindLocals)-1]
+				}
 				return err
 			}
 
+			if s.IsArena && len(ctx.arenaUnwindLocals) > 0 {
+				ctx.arenaUnwindLocals = ctx.arenaUnwindLocals[:len(ctx.arenaUnwindLocals)-1]
+			}
 			ctx.loopBreakDepths = ctx.loopBreakDepths[:len(ctx.loopBreakDepths)-1]
 			ctx.loopContinueDepths = ctx.loopContinueDepths[:len(ctx.loopContinueDepths)-1]
 			ctx.loopDeferDepths = ctx.loopDeferDepths[:len(ctx.loopDeferDepths)-1]
@@ -763,7 +822,7 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 				varLocalWasm = valTypeF32
 			case "f64":
 				varLocalWasm = valTypeF64
-			case "i64":
+			case "i64", "u64":
 				varLocalWasm = valTypeI64
 			}
 		}
@@ -855,7 +914,7 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 				varLocalWasm = valTypeF32
 			case "f64":
 				varLocalWasm = valTypeF64
-			case "i64":
+			case "i64", "u64":
 				varLocalWasm = valTypeI64
 			}
 		}
@@ -879,8 +938,17 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 		ctx.emitSetLocal(varLocal)
 		ctx.ir.FlushToBuffer(buf)
 
+		if s.IsArena {
+			ctx.arenaUnwindLocals = append(ctx.arenaUnwindLocals, savedArenaLocal)
+		}
 		if err := ctx.compileBlock(buf, s.Body); err != nil {
+			if s.IsArena && len(ctx.arenaUnwindLocals) > 0 {
+				ctx.arenaUnwindLocals = ctx.arenaUnwindLocals[:len(ctx.arenaUnwindLocals)-1]
+			}
 			return err
+		}
+		if s.IsArena && len(ctx.arenaUnwindLocals) > 0 {
+			ctx.arenaUnwindLocals = ctx.arenaUnwindLocals[:len(ctx.arenaUnwindLocals)-1]
 		}
 
 		if s.IsArena {
@@ -970,7 +1038,7 @@ func (ctx *fnContext) compileStmt(buf *bytes.Buffer, stmt Stmt) error {
 						bindingWasm = valTypeF64
 						loadOp = 0x2b
 						loadAlign = 3
-					case "i64":
+					case "i64", "u64":
 						bindingWasm = valTypeI64
 						loadOp = 0x29
 						loadAlign = 3
@@ -1140,7 +1208,7 @@ func emitCompoundOp(buf *bytes.Buffer, op string, operandType string) error {
 		familyBase = 0x92
 	case "f64":
 		familyBase = 0xa0
-	case "i64":
+	case "i64", "u64":
 		familyBase = 0x7c
 	default:
 		familyBase = 0x6a

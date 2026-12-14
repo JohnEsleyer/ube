@@ -349,13 +349,31 @@ func check(args []string) error {
 			validate = true
 		case arg == "--no-validate":
 			validate = false
+		case arg == "--wasm" || arg == "--wasi1" || arg == "--target=wasi1" || arg == "--target=wasi":
+			target = "wasi1"
+		case arg == "--wasi2" || arg == "--target=wasi2" || arg == "--target=wasi0.2" || arg == "--target=component":
+			target = "wasi2"
 		case strings.HasPrefix(arg, "--target="):
-			target = strings.TrimPrefix(arg, "--target=")
+			t := strings.TrimPrefix(arg, "--target=")
+			if t == "wasi1" || t == "wasi" {
+				target = "wasi1"
+			} else if t == "wasi2" || t == "wasi0.2" || t == "component" {
+				target = "wasi2"
+			} else {
+				return fmt.Errorf("unsupported target %q (valid targets: wasi1, wasi2)", t)
+			}
 		case arg == "--target" || arg == "-t":
 			if i+1 >= len(args) {
 				return fmt.Errorf("%s requires a target (wasi1 or wasi2)", arg)
 			}
-			target = args[i+1]
+			t := args[i+1]
+			if t == "wasi1" || t == "wasi" {
+				target = "wasi1"
+			} else if t == "wasi2" || t == "wasi0.2" || t == "component" {
+				target = "wasi2"
+			} else {
+				return fmt.Errorf("unsupported target %q (valid targets: wasi1, wasi2)", t)
+			}
 			i++
 		case strings.HasPrefix(arg, "-"):
 			return fmt.Errorf("unknown check option %s", arg)
@@ -368,13 +386,13 @@ func check(args []string) error {
 		}
 	}
 	start := time.Now()
+	backend := activateBackend(target)
 	prog, report, err := loadAndCheck(file)
 	if err == nil && validate && prog != nil {
 		// check/build parity: lower and validate the module produced by the
 		// selected backend. A package without `fn main` cannot be fully
 		// linked, so only the frontend runs for libraries.
 		if requireExecutablePackage(prog) == nil {
-			backend := activateBackend(target)
 			if _, cerr := backend.Compile(prog, targets.TargetConfig{}); cerr != nil {
 				err = enrichWITError(prog, cerr)
 			}

@@ -12,7 +12,7 @@ func (e *wasmEmitter) buildGrowMemoryFunc() []byte {
 
 	// param 0: req_end (i32)
 	// local 1: current_bytes
-	// local 2: needed_pages
+	// local 2: exact_pages
 	body.WriteByte(0x3f) // memory.size
 	body.WriteByte(0x00)
 	emitI32Const(&body, 16)
@@ -25,7 +25,7 @@ func (e *wasmEmitter) buildGrowMemoryFunc() []byte {
 	body.WriteByte(0x04)
 	body.WriteByte(valTypeVoid)
 
-	// needed = ((req_end - current + 65535) >> 16) + 16 pages of slack.
+	// exact_pages = (req_end - current + 65535) >> 16
 	emitLocalGet(&body, 0)
 	emitLocalGet(&body, 1)
 	body.WriteByte(0x6b) // i32.sub
@@ -33,9 +33,18 @@ func (e *wasmEmitter) buildGrowMemoryFunc() []byte {
 	body.WriteByte(0x6a) // i32.add
 	emitI32Const(&body, 16)
 	body.WriteByte(0x76) // i32.shr_u
+	emitLocalSet(&body, 2)
+
+	// Try growing with 16 pages of slack; if near the 2 GiB cap, retry exact_pages.
+	emitLocalGet(&body, 2)
 	emitI32Const(&body, 16)
 	body.WriteByte(0x6a) // i32.add
-	emitLocalSet(&body, 2)
+	body.WriteByte(0x40) // memory.grow
+	body.WriteByte(0x00)
+	emitI32Const(&body, -1)
+	body.WriteByte(0x46) // i32.eq
+	body.WriteByte(0x04)
+	body.WriteByte(valTypeVoid)
 
 	emitLocalGet(&body, 2)
 	body.WriteByte(0x40) // memory.grow
@@ -45,6 +54,8 @@ func (e *wasmEmitter) buildGrowMemoryFunc() []byte {
 	body.WriteByte(0x04)
 	body.WriteByte(valTypeVoid)
 	body.WriteByte(0x00) // unreachable: out of memory
+	body.WriteByte(0x0b)
+
 	body.WriteByte(0x0b)
 
 	body.WriteByte(0x0b)
@@ -72,6 +83,11 @@ func (e *wasmEmitter) buildIntToStrFunc() []byte {
 	emitI32Const(&body, -8)
 	body.WriteByte(0x71)
 	emitLocalSet(&body, 1)
+
+	emitLocalGet(&body, 1)
+	emitI32Const(&body, 40)
+	body.WriteByte(0x6a)
+	emitCallIdx(&body, e.FnIndex("__ube_grow_memory"))
 
 	emitLocalGet(&body, 1)
 	emitI32Const(&body, 40)
@@ -199,6 +215,11 @@ func (e *wasmEmitter) buildF64ToStrFunc() []byte {
 	emitI32Const(&body, -8)
 	body.WriteByte(0x71)
 	emitLocalSet(&body, 1)
+
+	emitLocalGet(&body, 1)
+	emitI32Const(&body, 64)
+	body.WriteByte(0x6a)
+	emitCallIdx(&body, e.FnIndex("__ube_grow_memory"))
 
 	emitLocalGet(&body, 1)
 	emitI32Const(&body, 64)
@@ -595,6 +616,11 @@ func (e *wasmEmitter) buildInt64ToStrFunc() []byte {
 	emitLocalGet(&body, 1)
 	emitI32Const(&body, 40)
 	body.WriteByte(0x6a)
+	emitCallIdx(&body, e.FnIndex("__ube_grow_memory"))
+
+	emitLocalGet(&body, 1)
+	emitI32Const(&body, 40)
+	body.WriteByte(0x6a)
 	body.WriteByte(0x24)
 	writeUleb128(&body, 0)
 
@@ -746,28 +772,33 @@ func (e *wasmEmitter) buildStrConcatFunc() []byte {
 	body.WriteByte(0x21)
 	writeUleb128(&body, 4)
 
+	// local 5 = align8(global 0)
 	body.WriteByte(0x23)
 	writeUleb128(&body, 0)
-	body.WriteByte(0x21)
-	writeUleb128(&body, 5)
-
-	body.WriteByte(0x20)
-	writeUleb128(&body, 5)
-	body.WriteByte(0x20)
-	writeUleb128(&body, 4)
+	emitI32Const(&body, 7)
 	body.WriteByte(0x6a)
-	body.WriteByte(0x24)
-	writeUleb128(&body, 0)
+	emitI32Const(&body, -8)
+	body.WriteByte(0x71)
+	emitLocalSet(&body, 5)
 
-	body.WriteByte(0x23)
-	writeUleb128(&body, 0)
-	body.WriteByte(0x21)
-	writeUleb128(&body, 6)
+	// local 6 = align8(local 5 + local 4)
+	emitLocalGet(&body, 5)
+	emitLocalGet(&body, 4)
+	body.WriteByte(0x6a)
+	emitI32Const(&body, 7)
+	body.WriteByte(0x6a)
+	emitI32Const(&body, -8)
+	body.WriteByte(0x71)
+	emitLocalSet(&body, 6)
 
-	body.WriteByte(0x20)
-	writeUleb128(&body, 6)
-	body.WriteByte(0x41)
-	writeSleb128(&body, 8)
+	// Ensure linear memory covers local 6 + 8 before bumping global 0 or storing.
+	emitLocalGet(&body, 6)
+	emitI32Const(&body, 8)
+	body.WriteByte(0x6a)
+	emitCallIdx(&body, e.FnIndex("__ube_grow_memory"))
+
+	emitLocalGet(&body, 6)
+	emitI32Const(&body, 8)
 	body.WriteByte(0x6a)
 	body.WriteByte(0x24)
 	writeUleb128(&body, 0)

@@ -10,14 +10,13 @@ import (
 
 	"github.com/JohnEsleyer/ube/pkg/compiler"
 	"github.com/JohnEsleyer/ube/pkg/targets"
-	"github.com/JohnEsleyer/ube/pkg/targets/wasi1"
-	"github.com/JohnEsleyer/ube/pkg/targets/wasi2"
 )
 
 func run(args []string) error {
 	target := "."
 	var programArgs []string
 	memTrace := false
+	explainArenas := false
 	ai := false
 	runTarget := "wasi2"
 
@@ -26,6 +25,8 @@ func run(args []string) error {
 		arg := args[i]
 		if arg == "--mem-trace" || arg == "-mem-trace" {
 			memTrace = true
+		} else if arg == "--explain-arenas" || arg == "--emit-arena-plan" {
+			explainArenas = true
 		} else if arg == "--wasi2" || arg == "--target=wasi2" || arg == "--target=wasi0.2" || arg == "--target=component" {
 			runTarget = "wasi2"
 		} else if arg == "--wasi1" || arg == "--target=wasi1" || arg == "--target=wasi" {
@@ -64,19 +65,14 @@ func run(args []string) error {
 	if memTrace {
 		runTarget = "wasi1"
 	}
-	backend := getBackend(runTarget)
-	applyStdlibOverlay(backend)
-
-	if runTarget == "wasi2" {
-		compiler.RegisterHostLayer(wasi2.NewHostLayer())
-		compiler.RegisterAbiLayer(wasi2.NewAbiLayer())
-	} else {
-		compiler.RegisterHostLayer(wasi1.NewHostLayer())
-	}
+	backend := activateBackend(runTarget)
 
 	ast, _, err := loadAndCheck(target)
 	if err != nil {
 		stopAnim()
+		if ai {
+			return fmt.Errorf("%s", formatDiagnosticAI(err))
+		}
 		return err
 	}
 	if err := requireExecutablePackage(ast); err != nil {
@@ -96,7 +92,14 @@ func run(args []string) error {
 	wasmBytes, err := backend.Compile(ast, targets.TargetConfig{MemTrace: memTrace})
 	if err != nil {
 		stopAnim()
-		return fmt.Errorf("failed to compile to WebAssembly: %w", err)
+		enriched := enrichWITError(ast, err)
+		if ai {
+			return fmt.Errorf("%s", formatDiagnosticAI(enriched))
+		}
+		if strings.HasPrefix(enriched.Error(), "[") || strings.HasPrefix(enriched.Error(), "error[UBE-") {
+			return enriched
+		}
+		return fmt.Errorf("failed to compile to WebAssembly: %w", enriched)
 	}
 
 	if writeErr := os.WriteFile(wasmPath, wasmBytes, 0755); writeErr != nil {
@@ -110,6 +113,16 @@ func run(args []string) error {
 
 	elapsed := time.Since(start).Round(time.Millisecond)
 	stopAnim()
+
+	if explainArenas && ast != nil {
+		if len(ast.ArenaNotes) == 0 {
+			fmt.Fprintln(os.Stderr, "  (no implicit arenas inserted)")
+		} else {
+			for _, note := range ast.ArenaNotes {
+				fmt.Fprintf(os.Stderr, "  arena: %s\n", note)
+			}
+		}
+	}
 
 	fmt.Printf("%s %s %s\n", paint("◆", colorPurpleBold), paint("Compiled", colorPurple), paint(fmt.Sprintf("%s (%s)", fileName, elapsed), colorDim))
 

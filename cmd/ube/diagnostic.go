@@ -51,7 +51,13 @@ func formatDiagnosticAI(rawErr error) string {
 // key-value fields. Unrecognized messages fall through to class "error".
 func classifyMessage(msg string) (class, fields string) {
 	switch {
-	case strings.HasPrefix(msg, "Type mismatch"):
+	case strings.Contains(msg, "UBE-CODEGEN-"):
+		return "internal_compiler_error", "code:UBE-CODEGEN-001"
+	case strings.Contains(msg, "UBE-WASM-"):
+		return "invalid_wasm", "code:UBE-WASM-001"
+	case strings.Contains(msg, "UBE-WIT-"):
+		return "wit_mapping_missing", "code:UBE-WIT-002"
+	case strings.HasPrefix(msg, "Type mismatch") || strings.Contains(msg, "type mismatch"):
 		if m := reExpectedGot.FindStringSubmatch(msg); m != nil {
 			return "type_mismatch", "expected:" + m[1] + "|got:" + m[2]
 		}
@@ -71,7 +77,7 @@ func classifyMessage(msg string) (class, fields string) {
 			return "arena_mut_escape", "var:" + m[1]
 		}
 		return "arena_mut_escape", ""
-	case strings.Contains(msg, "without promote()"):
+	case strings.Contains(msg, "without promote"):
 		if m := reQuotedVar.FindStringSubmatch(msg); m != nil {
 			return "arena_escape", "var:" + m[1]
 		}
