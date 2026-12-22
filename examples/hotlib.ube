@@ -1,0 +1,5 @@
+package hotlib
+
+export fn tick(dt: f32, speed: f32) -> f32 {
+    return dt * speed
+}

@@ -1,0 +1,39 @@
+package main
+
+struct Vec2 {
+    x: i32,
+    y: i32,
+}
+
+fn (view v Vec2) manhattan() -> i32 {
+    return v.x + v.y
+}
+
+struct Player {
+    hp: i32,
+    pos: Vec2,
+    forward pos { manhattan }
+}
+
+enum Command {
+    Idle,
+    Move(i32, i32),
+    Quit,
+}
+
+fn step(cmd: Command) -> i32 {
+    match cmd {
+        Command::Idle => { return 0 }
+        Command::Move(dx, dy) => { return dx + dy }
+        Command::Quit => { return -1 }
+    }
+    return 0
+}
+
+fn main() {
+    let p = Player { hp: 100, pos: Vec2 { x: 3, y: 4 } }
+    let c = Command::Move(10, 20)
+    let delta = step(c)
+    println("Ube Native ready!")
+    println(delta)
+}
