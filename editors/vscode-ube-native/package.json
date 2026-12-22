@@ -1,0 +1,36 @@
+{
+  "name": "ube-native",
+  "displayName": "Ube Native",
+  "description": "Syntax highlighting for Ube Native (.ube)",
+  "version": "0.1.0",
+  "publisher": "ube-lang",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "ube",
+        "aliases": [
+          "Ube",
+          "Ube Native",
+          "ube"
+        ],
+        "extensions": [
+          ".ube"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "ube",
+        "scopeName": "source.ube",
+        "path": "./syntaxes/ube.tmLanguage.json"
+      }
+    ]
+  }
+}
