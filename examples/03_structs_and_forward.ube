@@ -1,0 +1,31 @@
+package main
+
+struct Vec2 {
+    x: i32,
+    y: i32,
+}
+
+fn (view v Vec2) manhattan() -> i32 {
+    return v.x + v.y
+}
+
+fn (mut v Vec2) translate(dx: i32, dy: i32) {
+    v.x += dx
+    v.y += dy
+}
+
+// Explicit composition with `forward` replaces anonymous struct embedding.
+struct RigidBody {
+    mass: i32,
+    pos: Vec2,
+    forward pos { manhattan, translate }
+}
+
+fn main() {
+    let body = RigidBody {
+        mass: 10,
+        pos: Vec2 { x: 3, y: 4 },
+    }
+    println("RigidBody created")
+    println(body.mass)
+}

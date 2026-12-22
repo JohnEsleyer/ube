@@ -1,0 +1,9 @@
+package hotlib
+
+export fn add(a: i32, b: i32) -> i32 {
+    return a + b
+}
+
+export fn step_physics(pos: f32, vel: f32, dt: f32) -> f32 {
+    return pos + vel * dt
+}

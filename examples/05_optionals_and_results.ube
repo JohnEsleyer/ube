@@ -1,0 +1,20 @@
+package main
+
+fn find_port(env_code: i32) -> i32? {
+    if env_code == 1 {
+        return 8080
+    }
+    return none
+}
+
+fn parse_positive(x: i32) -> i32 ! string {
+    if x < 0 {
+        return error("must be positive")
+    }
+    return x
+}
+
+fn main() {
+    let port = find_port(0) or_else 3000
+    println(port)
+}

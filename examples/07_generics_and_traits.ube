@@ -1,0 +1,17 @@
+package main
+
+trait Drawable {
+    fn draw(view self: i32)
+}
+
+struct Stack[T] {
+    items: []T,
+}
+
+fn summarize(view name: string, view vals: []i32) -> i32 {
+    return 0
+}
+
+fn main() {
+    println("Generics and traits eject cleanly to Rust via `ube eject`")
+}

@@ -1,0 +1,13 @@
+{
+  "iconDefinitions": {
+    "ube": {
+      "iconPath": "./ube.svg"
+    }
+  },
+  "fileExtensions": {
+    "ube": "ube"
+  },
+  "languageIds": {
+    "ube": "ube"
+  }
+}

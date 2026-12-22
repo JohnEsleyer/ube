@@ -1,0 +1,19 @@
+package main
+
+fn main() {
+    let target = 5
+    let mut sum = 0
+    let mut i = 1
+
+    while i <= target {
+        sum += i
+        i += 1
+    }
+
+    if sum == 15 {
+        println("sum matches 15")
+    } else {
+        println("unexpected sum")
+    }
+    println(sum)
+}

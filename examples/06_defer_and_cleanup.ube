@@ -1,0 +1,16 @@
+package main
+
+fn close_resource() {
+    println("deferred cleanup ran")
+}
+
+fn run_task() -> i32 {
+    defer close_resource()
+    println("working...")
+    return 42
+}
+
+fn main() {
+    let result = run_task()
+    println(result)
+}
