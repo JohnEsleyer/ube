@@ -1,0 +1,213 @@
+# Ube Native — Single-File Language Reference (llm.txt)
+
+Ube Native is a statically typed, zero-GC, exception-free systems and game prototyping language with a **hybrid two-output compiler**:
+
+1. **Primary backend (`ube build` / `ube run`):** Emits C99/C11 (one `.c` + `.h` per package) with `#line` directives, content-addressed `.o` caching, and `--lib` (`.so`/`.dylib`/`.dll`) for native hot reload. Prefers `tcc` → `zig cc` → `clang` → `gcc` → `cc`.
+2. **Graduation tool (`ube eject`):** Emits clean, readable, dependency-free Rust directly from the **pre-monomorphization** typed AST.
+
+---
+
+## 1. Philosophy & Core Rules
+
+- **Native value layout:** Stack structs by default, contiguous inline `[]Struct` slices, 64-bit native pointers, C-compatible ABI layout.
+- **Easy Rust ownership, zero lifetime sigils:**
+  - Variables are immutable by default (`let x = 1`); use `let mut x = 1` for mutation.
+  - Ownership transfers use explicit `move x`.
+  - Borrow parameters/receivers use keywords: `view T` (shared read-only) and `mut T` (exclusive mutable).
+  - Raw `&` is a lexer error — never use `&`, `&mut`, `*`, or `'a`.
+  - `view` and `mut` loans are **second-class**: they cannot be stored in struct fields or returned from functions (diagnostic `E0597`).
+- **Zero-friction Rust graduation:**
+  - No anonymous struct embedding — use named fields + optional `forward`.
+  - Always use `::` for enum variants (`Command::Move(10, 20)`), never `.`.
+  - No `spawn` keyword, bidirectional `Chan[T]`, or `select` — use `thread::spawn`, `channel[T]()`, and `while let msg = rx.try_recv()`.
+  - No implicit auto-arenas or `promote(x)` — use explicit `Arena` values with `.reset()`.
+  - RAII `Drop` first; `defer` is a minimal fallback.
+
+---
+
+## 2. CLI Commands
+
+```bash
+ube check <file.ube>
+ube build <file.ube> [-o out] [--release] [--lib] [--cc <compiler>] [--emit-c]
+ube run   <file.ube> [--release] [--cc <compiler>]
+ube eject <file.ube> [-o out.rs]
+ube explain <code>      # e.g. E0382, E0502, E0499, E0597
+ube version
+```
+
+---
+
+## 3. Types
+
+- **Signed integers:** `i8`, `i16`, `i32`, `i64`, `isize`
+- **Unsigned integers:** `u8`, `u16`, `u32`, `u64`, `usize`
+- **Floats:** `f32`, `f64`
+- **Other primitives:** `bool`, `string`
+- **Slices:** `[]T`
+- **Optionals:** `T?` with value `none`
+- **Results:** `T ! E` with error value `error(e)`, propagation `?`, fallback `or_else`
+- **Loans (params/receivers only):** `view T`, `mut T`
+
+---
+
+## 4. Syntax Overview
+
+### Package, Constants, Imports
+```ube
+package main
+import "std/pool" as pool
+
+const MAX_ENTITIES: i32 = 1024
+```
+
+### Variables, Control Flow, Functions
+```ube
+fn add(a: i32, b: i32) -> i32 {
+    return a + b
+}
+
+fn main() {
+    let x = 5
+    let mut sum = 0
+    let mut i = 1
+    while i <= x {
+        sum += i
+        i += 1
+    }
+    if sum == 15 {
+        println("ok")
+    } else {
+        println("fail")
+    }
+    println(sum)
+}
+```
+
+### Structs, Methods, and `forward` Composition
+```ube
+struct Vec2 {
+    x: i32,
+    y: i32,
+}
+
+fn (view v Vec2) manhattan() -> i32 {
+    return v.x + v.y
+}
+
+fn (mut v Vec2) translate(dx: i32, dy: i32) {
+    v.x += dx
+    v.y += dy
+}
+
+// Explicit method forwarding replaces anonymous struct embedding:
+struct RigidBody {
+    mass: i32,
+    pos: Vec2,
+    forward pos { manhattan, translate }
+}
+```
+
+### Enums (`::` Everywhere) and `match`
+```ube
+enum Command {
+    Idle,
+    Move(i32, i32),
+    Jump(i32),
+    Quit,
+}
+
+fn apply(cmd: Command) -> i32 {
+    match cmd {
+        Command::Idle => { return 0 }
+        Command::Move(dx, dy) => { return dx + dy }
+        Command::Jump(h) => { return h * 2 }
+        Command::Quit => { return -1 }
+    }
+    return 0
+}
+```
+
+### Optionals, Results, and `defer`
+```ube
+fn find_port(code: i32) -> i32? {
+    if code == 1 { return 8080 }
+    return none
+}
+
+fn parse_positive(x: i32) -> i32 ! string {
+    if x < 0 { return error("must be positive") }
+    return x
+}
+
+fn demo() -> i32 {
+    defer println("cleanup")
+    let port = find_port(0) or_else 3000
+    return port
+}
+```
+
+### Generics, Traits, and Native C Exports
+```ube
+trait Drawable {
+    fn draw(view self: i32)
+}
+
+struct Stack[T] {
+    items: []T,
+}
+
+// Compiled to a real exported C symbol with `ube build --lib`:
+export fn tick(dt: f32, speed: f32) -> f32 {
+    return dt * speed
+}
+```
+
+---
+
+## 5. Ownership Diagnostics (Rust Equivalents)
+
+| Code | Meaning |
+| --- | --- |
+| `E0382` | Value used after explicit `move x` |
+| `E0502` | Cannot borrow as `mut` while also borrowed as `view` |
+| `E0499` | Cannot borrow as `mut` more than once at a time |
+| `E0597` | `view`/`mut` loan cannot be stored in a struct field or returned from a function |
+
+---
+
+## 6. Ube Native → Rust Ejection Mapping (`ube eject`)
+
+| Ube Native | Rust Output |
+| --- | --- |
+| `view s: string` | `s: &str` |
+| `view xs: []T` | `xs: &[T]` |
+| `mut xs: []T` | `xs: &mut Vec<T>` |
+| `view x: T` | `x: &T` |
+| `mut x: T` | `x: &mut T` |
+| `move x` | `x` (by value) |
+| `struct Stack[T]` | `struct Stack<T>` (pre-monomorphization) |
+| `Enum::Variant` | `Enum::Variant` |
+| `T?` / `none` | `Option<T>` / `None` |
+| `T ! E` / `error(e)` / `?` | `Result<T, E>` / `Err(e)` / `?` |
+| `a or_else b` | `a.unwrap_or(b)` |
+| `forward field { m }` | 1-line `impl` wrapper method |
+| `export fn f(...)` | `#[no_mangle] pub extern "C" fn f(...)` |
+| `defer expr` | `let _defer_0 = Defer(Some(|| { expr; }));` (6-line local helper) |
+
+---
+
+## 7. Repository Layout
+
+- `cmd/ube/main.go` — CLI (`check`, `build`, `run`, `eject`, `explain`, `version`)
+- `pkg/ast/ast.go` — AST definitions
+- `pkg/lexer/lexer.go` — Tokenizer
+- `pkg/parser/parser.go` — Recursive-descent parser
+- `pkg/typecheck/typecheck.go` — Checker, ownership diagnostics, `ExplainError`
+- `pkg/monomorphize/monomorphize.go` — Monomorphization entry point for C backend
+- `pkg/modcache/buildcache.go` — SHA-256 package cache keys
+- `pkg/targets/nativec/nativec.go` — C99/C11 backend (`.h` + `.c` per package)
+- `pkg/targets/rustgen/rustgen.go` — Rust graduation backend (`ube eject`)
+- `editors/vscode-ube-native/` — VS Code syntax highlighting & `.ube` file icon (`ube.svg`)
+- `install.sh` / `install_vscode.sh` — System and VS Code extension installers
+- `examples/` — 8 numbered feature examples (`01_hello.ube` .. `08_export_hotlib.ube`)
