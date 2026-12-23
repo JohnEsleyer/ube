@@ -22,9 +22,59 @@ type Program struct {
 }
 
 type ImportDecl struct {
-	Path  string
-	Alias string
-	Span  Span
+	Path    string
+	Alias   string
+	Prefix  string   // canonical C/Rust module symbol prefix (set by loader)
+	Program *Program // resolved module AST (set by loader, nil if unloaded)
+	Span    Span
+}
+
+// EffectiveAlias returns the explicit import alias, or a default alias derived from Path.
+func (d *ImportDecl) EffectiveAlias() string {
+	if d.Alias != "" {
+		return d.Alias
+	}
+	return DefaultImportAlias(d.Path)
+}
+
+// DefaultImportAlias derives a sanitized identifier from an import path.
+func DefaultImportAlias(path string) string {
+	p := path
+	for i := len(p) - 1; i >= 0; i-- {
+		if p[i] == '/' || p[i] == '\\' {
+			p = p[i+1:]
+			break
+		}
+	}
+	if len(p) > 4 && p[len(p)-4:] == ".ube" {
+		p = p[:len(p)-4]
+	}
+	return SanitizeIdent(p)
+}
+
+// SanitizeIdent converts a string into a C/Rust-safe identifier segment.
+func SanitizeIdent(s string) string {
+	if s == "" {
+		return "mod"
+	}
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if isAlpha || isDigit {
+			out = append(out, c)
+		} else {
+			out = append(out, '_')
+		}
+	}
+	if len(out) == 0 {
+		return "mod"
+	}
+	if out[0] >= '0' && out[0] <= '9' {
+		out = append([]byte{'_'}, out...)
+	}
+	return string(out)
 }
 
 // Decl is implemented by all top-level declarations.
@@ -412,6 +462,16 @@ type MoveExpr struct {
 
 func (*MoveExpr) exprNode()       {}
 func (e *MoveExpr) GetSpan() Span { return e.Span }
+
+// LoanExpr represents a call-site/explicit loan: `view x` or `mut x`.
+type LoanExpr struct {
+	Kind LoanKind
+	Expr Expr
+	Span Span
+}
+
+func (*LoanExpr) exprNode()       {}
+func (e *LoanExpr) GetSpan() Span { return e.Span }
 
 type UnaryExpr struct {
 	Op   string

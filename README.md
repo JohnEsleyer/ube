@@ -27,4 +27,10 @@ go build -o ube ./cmd/ube
 ./ube run examples/game.ube
 ./ube build --lib examples/hotlib.ube -o libhot.so
 ./ube eject examples/game.ube -o game.rs
+./ube eject examples/game.ube -o game.rs --safe-exports --prod
+./ube eject examples/game.ube -o game.rs --safe-exports --prelude my_runtime::prelude::* --prod
 ```
+
+- **Multi-file modules:** `import "bot" as bot` (or `import "bot"` using the default alias) resolves relative `.ube` files with cycle detection and emits per-module `.h`/`.c` files for C11 or inline `pub mod` blocks for Rust.
+- **Discard identifier:** `_` is supported in `let _ = expr`, function parameters (`_: i32`), `for _ in ...`, `while let _ = ...`, and match bindings (`Command::Move(dx, _)`).
+- **Eject modes:** Plain `ube eject` emits standalone C-ABI Rust (`#[no_mangle] pub extern "C" fn`). Pass `--safe-exports`, `--prelude <path>`, and/or `--prod` for safe Rust module output.

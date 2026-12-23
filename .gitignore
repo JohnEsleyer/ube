@@ -4,3 +4,10 @@
 *.dylib
 *.dll
 *.rs
+
+# All files and directories starting with an underscore is ignored.
+_* 
+_*/
+
+# Textify
+codebase.txt

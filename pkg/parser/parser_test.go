@@ -54,3 +54,28 @@ fn main() {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestParseWildcardDiscardAndQualifiedPattern(t *testing.T) {
+	src := `package main
+fn take(_: i32, dt: f32) {
+    let _ = dt
+    let _: i32 = 1
+    match s {
+        bot::Cmd::Move(dx, _) => { let _ = dx }
+        _ => {}
+    }
+}`
+	prog, err := Parse("discard.ube", src)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	fn := prog.Decls[0].(*ast.FnDecl)
+	if fn.Params[0].Name != "_" {
+		t.Fatalf("expected '_' param name, got %q", fn.Params[0].Name)
+	}
+	ms := fn.Body.Stmts[2].(*ast.MatchStmt)
+	pat := ms.Arms[0].Pattern
+	if pat.EnumName != "bot::Cmd" || pat.Variant != "Move" || len(pat.Bindings) != 2 || pat.Bindings[1] != "_" {
+		t.Fatalf("unexpected qualified pattern: %+v", pat)
+	}
+}

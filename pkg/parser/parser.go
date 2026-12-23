@@ -63,6 +63,14 @@ func (p *Parser) expect(kind lexer.TokenKind, what string) (lexer.Token, error) 
 	return p.advance(), nil
 }
 
+func (p *Parser) expectIdentOrUnderscore(what string) (lexer.Token, error) {
+	tok := p.peek()
+	if tok.Kind != lexer.TokIdent && tok.Kind != lexer.TokUnderscore {
+		return tok, fmt.Errorf("%s: expected %s, got %q", tok.Span, what, tok.Text)
+	}
+	return p.advance(), nil
+}
+
 func (p *Parser) parseProgram(file string) (*ast.Program, error) {
 	prog := &ast.Program{
 		Package: "main",
@@ -416,7 +424,7 @@ func (p *Parser) parseFnDecl(export, externC bool, sp ast.Span) (*ast.FnDecl, er
 		} else if p.match(lexer.TokMut) {
 			loan = ast.LoanMut
 		}
-		pname, err := p.expect(lexer.TokIdent, "parameter name")
+		pname, err := p.expectIdentOrUnderscore("parameter name or '_'")
 		if err != nil {
 			return nil, err
 		}
@@ -622,7 +630,7 @@ func (p *Parser) parseStmt() (ast.Stmt, error) {
 func (p *Parser) parseLetStmt() (*ast.LetStmt, error) {
 	tok := p.advance() // let
 	mutable := p.match(lexer.TokMut)
-	name, err := p.expect(lexer.TokIdent, "variable name")
+	name, err := p.expectIdentOrUnderscore("variable name or '_'")
 	if err != nil {
 		return nil, err
 	}
@@ -678,7 +686,7 @@ func (p *Parser) parseIfStmt() (*ast.IfStmt, error) {
 func (p *Parser) parseWhileStmt() (ast.Stmt, error) {
 	tok := p.advance() // while
 	if p.match(lexer.TokLet) {
-		name, err := p.expect(lexer.TokIdent, "binding name")
+		name, err := p.expectIdentOrUnderscore("binding name or '_'")
 		if err != nil {
 			return nil, err
 		}
@@ -708,7 +716,7 @@ func (p *Parser) parseWhileStmt() (ast.Stmt, error) {
 
 func (p *Parser) parseForStmt() (*ast.ForInStmt, error) {
 	tok := p.advance() // for
-	name, err := p.expect(lexer.TokIdent, "loop variable")
+	name, err := p.expectIdentOrUnderscore("loop variable or '_'")
 	if err != nil {
 		return nil, err
 	}
@@ -778,16 +786,25 @@ func (p *Parser) parsePattern() (ast.Pattern, error) {
 		id := p.advance()
 		pat := ast.Pattern{Variant: id.Text, Span: id.Span}
 		if p.match(lexer.TokColonColon) {
-			vn, err := p.expect(lexer.TokIdent, "variant name")
+			seg, err := p.expect(lexer.TokIdent, "variant or enum name")
 			if err != nil {
 				return pat, err
 			}
-			pat.EnumName = id.Text
-			pat.Variant = vn.Text
+			if p.match(lexer.TokColonColon) {
+				vn, err := p.expect(lexer.TokIdent, "variant name")
+				if err != nil {
+					return pat, err
+				}
+				pat.EnumName = id.Text + "::" + seg.Text
+				pat.Variant = vn.Text
+			} else {
+				pat.EnumName = id.Text
+				pat.Variant = seg.Text
+			}
 		}
 		if p.match(lexer.TokLParen) {
 			for p.peek().Kind != lexer.TokRParen && p.peek().Kind != lexer.TokEOF {
-				b, err := p.expect(lexer.TokIdent, "binding name")
+				b, err := p.expectIdentOrUnderscore("binding name or '_'")
 				if err != nil {
 					return pat, err
 				}
@@ -933,6 +950,20 @@ func (p *Parser) parseUnary() (ast.Expr, error) {
 			return nil, err
 		}
 		return &ast.MoveExpr{Expr: e, Span: sp}, nil
+	}
+	if p.match(lexer.TokView) {
+		e, err := p.parseUnary()
+		if err != nil {
+			return nil, err
+		}
+		return &ast.LoanExpr{Kind: ast.LoanView, Expr: e, Span: sp}, nil
+	}
+	if p.match(lexer.TokMut) {
+		e, err := p.parseUnary()
+		if err != nil {
+			return nil, err
+		}
+		return &ast.LoanExpr{Kind: ast.LoanMut, Expr: e, Span: sp}, nil
 	}
 	if p.peek().Kind == lexer.TokMinus || p.peek().Kind == lexer.TokBang {
 		op := p.advance().Text

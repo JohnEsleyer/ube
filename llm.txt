@@ -29,12 +29,18 @@ Ube Native is a statically typed, zero-GC, exception-free systems and game proto
 
 ```bash
 ube check <file.ube>
-ube build <file.ube> [-o out] [--release] [--lib] [--cc <compiler>] [--emit-c]
-ube run   <file.ube> [--release] [--cc <compiler>]
-ube eject <file.ube> [-o out.rs]
-ube explain <code>      # e.g. E0382, E0502, E0499, E0597
+ube build <file.ube> [-o out] [--dev|--prod|--release] [--lib] [--cc <compiler>] [--emit-c]
+ube run   <file.ube> [--dev|--prod|--release] [--cc <compiler>]
+ube eject <file.ube> [-o out.rs] [--safe-exports] [--prelude <path>] [--prod] [--engine <name>]
+ube explain <code>      # e.g. E0382, E0425, E0432, E0499, E0502, E0597
 ube version
 ```
+
+- `ube eject` modes:
+  - **Default:** Standalone Rust preserving `#[no_mangle] pub extern "C" fn` exports and struct definitions.
+  - **`--safe-exports`:** Emit regular `pub fn` exports instead of C-ABI exports.
+  - **`--prelude <path>`:** Emit `use <path>;` and omit opaque `extern "C"` struct definitions.
+  - **`--prod`:** Fold `is_dev()` to `false` for dead-code elimination.
 
 ---
 
@@ -53,13 +59,21 @@ ube version
 
 ## 4. Syntax Overview
 
-### Package, Constants, Imports
+### Package, Constants, Imports & Discards
 ```ube
 package main
-import "std/pool" as pool
+import "bot" as bot      // resolves relative ./bot or ./bot.ube (alias optional)
 
 const MAX_ENTITIES: i32 = 1024
+
+fn demo(_: i32, dt: f32) {
+    let _ = dt           // `_` discards values (repeatable in the same block)
+    let _ = bot::setup_scene(1)
+}
 ```
+- Imported modules expose their functions, structs, enums (including `alias::Enum::Variant`), and constants via `alias::name`.
+- Qualified calls without an import must match an `extern "C"` declaration (e.g. `extern "C" fn host_tick(...)` called as `host::tick(...)`); otherwise `E0425` is reported.
+- `_` is also allowed in `for _ in ...`, `while let _ = ...`, and match tuple bindings (`Command::Move(dx, _)`).
 
 ### Variables, Control Flow, Functions
 ```ube
@@ -165,13 +179,15 @@ export fn tick(dt: f32, speed: f32) -> f32 {
 
 ---
 
-## 5. Ownership Diagnostics (Rust Equivalents)
+## 5. Ownership & Module Diagnostics
 
 | Code | Meaning |
 | --- | --- |
 | `E0382` | Value used after explicit `move x` |
-| `E0502` | Cannot borrow as `mut` while also borrowed as `view` |
+| `E0425` | Unresolved qualified name, module symbol, type alias, or enum variant (check `import` or `extern "C"` declarations) |
+| `E0432` | Unresolved or circular module `import` |
 | `E0499` | Cannot borrow as `mut` more than once at a time |
+| `E0502` | Cannot borrow as `mut` while also borrowed as `view` |
 | `E0597` | `view`/`mut` loan cannot be stored in a struct field or returned from a function |
 
 ---
@@ -192,7 +208,10 @@ export fn tick(dt: f32, speed: f32) -> f32 {
 | `T ! E` / `error(e)` / `?` | `Result<T, E>` / `Err(e)` / `?` |
 | `a or_else b` | `a.unwrap_or(b)` |
 | `forward field { m }` | 1-line `impl` wrapper method |
-| `export fn f(...)` | `#[no_mangle] pub extern "C" fn f(...)` |
+| `import "bot" as b` | `pub mod bot { ... }` (+ `use self::bot as b;` if aliased) |
+| `let _ = expr` | `let _ = expr;` (emits `(void)(expr);` in C11) |
+| `a + b` / `(a + b) * c` | Precedence-aware minimal parentheses (no noisy outer parens) |
+| `export fn f(...)` | `#[no_mangle] pub extern "C" fn f(...)` (or `pub fn f(...)` with `--safe-exports`) |
 | `defer expr` | `let _defer_0 = Defer(Some(|| { expr; }));` (6-line local helper) |
 
 ---
@@ -203,7 +222,8 @@ export fn tick(dt: f32, speed: f32) -> f32 {
 - `pkg/ast/ast.go` — AST definitions
 - `pkg/lexer/lexer.go` — Tokenizer
 - `pkg/parser/parser.go` — Recursive-descent parser
-- `pkg/typecheck/typecheck.go` — Checker, ownership diagnostics, `ExplainError`
+- `pkg/loader/loader.go` — Recursive relative module loader with cycle detection and deduplication
+- `pkg/typecheck/typecheck.go` — Checker, ownership/module diagnostics, `ExplainError`
 - `pkg/monomorphize/monomorphize.go` — Monomorphization entry point for C backend
 - `pkg/modcache/buildcache.go` — SHA-256 package cache keys
 - `pkg/targets/nativec/nativec.go` — C99/C11 backend (`.h` + `.c` per package)

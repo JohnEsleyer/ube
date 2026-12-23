@@ -20,5 +20,10 @@ else
   exit 1
 fi
 
-echo "Installed: $(command -v "${BIN_NAME}" || echo "${INSTALL_DIR}/${BIN_NAME}")"
-"${INSTALL_DIR}/${BIN_NAME}" version
+TARGET_BIN="${INSTALL_DIR}/${BIN_NAME}"
+RESOLVED_BIN="$(command -v "${BIN_NAME}" 2>/dev/null || true)"
+echo "Installed: ${TARGET_BIN}"
+if [ -n "${RESOLVED_BIN}" ] && [ "${RESOLVED_BIN}" != "${TARGET_BIN}" ]; then
+  echo "warning: '${BIN_NAME}' in PATH resolves to '${RESOLVED_BIN}', which shadows '${TARGET_BIN}'" >&2
+fi
+"${TARGET_BIN}" version
