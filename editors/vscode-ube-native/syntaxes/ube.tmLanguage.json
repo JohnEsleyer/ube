@@ -1,13 +1,17 @@
 {
   "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
-  "name": "Ube Native",
+  "name": "Ube 0.0.1-alpha",
   "scopeName": "source.ube",
   "patterns": [
     { "include": "#comments" },
     { "include": "#strings" },
+    { "include": "#tags" },
+    { "include": "#step-decl" },
+    { "include": "#contract-call" },
+    { "include": "#fn-decl" },
+    { "include": "#qualified-path" },
     { "include": "#keywords" },
     { "include": "#types" },
-    { "include": "#enum-variant" },
     { "include": "#functions" },
     { "include": "#numbers" },
     { "include": "#operators" }
@@ -15,15 +19,8 @@
   "repository": {
     "comments": {
       "patterns": [
-        {
-          "name": "comment.line.double-slash.ube",
-          "match": "//.*$"
-        },
-        {
-          "name": "comment.block.ube",
-          "begin": "/\\*",
-          "end": "\\*/"
-        }
+        { "name": "comment.line.double-slash.ube", "match": "//.*$" },
+        { "name": "comment.block.ube", "begin": "/\\*", "end": "\\*/" }
       ]
     },
     "strings": {
@@ -31,45 +28,37 @@
       "begin": "\"",
       "end": "\"",
       "patterns": [
-        {
-          "name": "constant.character.escape.ube",
-          "match": "\\\\."
-        }
+        { "name": "constant.character.escape.ube", "match": "\\\\." }
       ]
     },
-    "keywords": {
-      "patterns": [
-        {
-          "name": "keyword.control.ube",
-          "match": "\\b(if|else|while|for|in|match|break|continue|return|defer|or_else)\\b"
-        },
-        {
-          "name": "keyword.declaration.ube",
-          "match": "\\b(package|import|as|struct|enum|trait|fn|let|const|export|extern|forward)\\b"
-        },
-        {
-          "name": "storage.modifier.ube",
-          "match": "\\b(mut|view|move)\\b"
-        },
-        {
-          "name": "constant.language.ube",
-          "match": "\\b(true|false|none|error)\\b"
-        }
-      ]
+    "tags": {
+      "name": "entity.name.tag.ube",
+      "match": "#[a-zA-Z_][a-zA-Z0-9_-]*"
     },
-    "types": {
-      "patterns": [
-        {
-          "name": "support.type.primitive.ube",
-          "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|usize|isize|f32|f64|bool|string)\\b"
-        },
-        {
-          "name": "entity.name.type.ube",
-          "match": "\\b[A-Z][a-zA-Z0-9_]*\\b"
-        }
-      ]
+    "step-decl": {
+      "match": "\\b(step)\\s+([a-z_][a-zA-Z0-9_]*)\\b",
+      "captures": {
+        "1": { "name": "keyword.control.flow.ube" },
+        "2": { "name": "entity.name.section.step.ube" }
+      }
     },
-    "enum-variant": {
+    "contract-call": {
+      "match": "\\b(call)\\s+([A-Z][a-zA-Z0-9_]*)\\s*(::)\\s*([a-z_][a-zA-Z0-9_]*)\\b",
+      "captures": {
+        "1": { "name": "keyword.control.flow.ube" },
+        "2": { "name": "entity.name.type.contract.ube" },
+        "3": { "name": "punctuation.separator.namespace.ube" },
+        "4": { "name": "entity.name.function.contract.ube" }
+      }
+    },
+    "fn-decl": {
+      "match": "\\b(fn)\\s+([a-z_][a-zA-Z0-9_]*)\\b",
+      "captures": {
+        "1": { "name": "keyword.declaration.ube" },
+        "2": { "name": "entity.name.function.ube" }
+      }
+    },
+    "qualified-path": {
       "match": "\\b([A-Z][a-zA-Z0-9_]*)\\s*(::)\\s*([A-Za-z_][a-zA-Z0-9_]*)\\b",
       "captures": {
         "1": { "name": "entity.name.type.ube" },
@@ -77,22 +66,31 @@
         "3": { "name": "variable.other.enummember.ube" }
       }
     },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.declaration.ube", "match": "\\b(world|contract|unit|implements|requires|needs|struct|enum|fn|let|verify)\\b" },
+        { "name": "keyword.control.flow.ube", "match": "\\b(entry|step|next|branch|route|repeat|again|finish|call|done|fail|if|else|or_else|assert)\\b" },
+        { "name": "keyword.other.narrative.ube", "match": "\\b(summary|intent|tags|uses|pure|require|ensure)\\b" },
+        { "name": "storage.modifier.ube", "match": "\\b(mut|view|move|as)\\b" },
+        { "name": "constant.language.ube", "match": "\\b(true|false|none)\\b" }
+      ]
+    },
+    "types": {
+      "patterns": [
+        { "name": "support.type.primitive.ube", "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|usize|isize|f32|f64|bool|string)\\b" },
+        { "name": "entity.name.type.ube", "match": "\\b[A-Z][a-zA-Z0-9_]*\\b" }
+      ]
+    },
     "functions": {
       "match": "\\b([a-z_][a-zA-Z0-9_]*)\\s*(?=\\()",
       "captures": {
-        "1": { "name": "entity.name.function.ube" }
+        "1": { "name": "entity.name.function.call.ube" }
       }
     },
     "numbers": {
       "patterns": [
-        {
-          "name": "constant.numeric.float.ube",
-          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*\\b"
-        },
-        {
-          "name": "constant.numeric.integer.ube",
-          "match": "\\b[0-9][0-9_]*\\b"
-        }
+        { "name": "constant.numeric.float.ube", "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*\\b" },
+        { "name": "constant.numeric.integer.ube", "match": "\\b[0-9][0-9_]*\\b" }
       ]
     },
     "operators": {

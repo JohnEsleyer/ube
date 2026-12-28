@@ -1,0 +1,11 @@
+id = "ube"
+name = "Ube"
+version = "0.0.1"
+schema_version = 1
+authors = ["Ube Language Contributors"]
+description = "Syntax highlighting, folding, and narrative step outline for Ube 0.0.1-alpha (.ube)"
+repository = "https://github.com/ube-lang/ube-native"
+
+[grammars.ube]
+repository = "file:///media/john/4f4b301d-6085-48e0-85e2-a5f710b19884/Documents/030-ube/ube-native/editors/tree-sitter-ube"
+commit = "87d6741af8fecc6d825d2cb2edeeef72f654404d"

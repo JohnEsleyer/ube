@@ -1,0 +1,11 @@
+contract TaxTable {
+    summary "Computes sales tax in cents for a net taxable amount."
+    tags    #tax #pure
+
+    fn compute(taxed_base: i64) -> i64 ! string {
+        intent "Calculate flat sales tax on a non-negative taxable subtotal."
+        require taxed_base >= 0 "taxable base cannot be negative"
+        ensure  result >= 0     "tax cannot be negative"
+        uses    pure
+    }
+}

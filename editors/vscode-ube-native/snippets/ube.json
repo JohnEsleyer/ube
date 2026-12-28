@@ -1,0 +1,104 @@
+{
+  "Ube World": {
+    "prefix": "world",
+    "body": [
+      "world ${1:AppWorld} {",
+      "    summary \"${2:High-level description of this world.}\"",
+      "    tags    #${3:app}",
+      "",
+      "    unit ${4:Service} implements ${5:Contract}",
+      "",
+      "    entry ${4:Service}::${6:run}",
+      "}"
+    ],
+    "description": "Create a Ube world wiring file"
+  },
+  "Ube Contract": {
+    "prefix": "contract",
+    "body": [
+      "contract ${1:MyContract} {",
+      "    summary \"${2:Formal contract boundary description.}\"",
+      "    tags    #${3:domain}",
+      "",
+      "    fn ${4:execute}(${5:input: i32}) -> ${6:i32} {",
+      "        intent  \"${7:What this function guarantees.}\"",
+      "        require ${8:input >= 0} \"${9:input must be non-negative}\"",
+      "        ensure  ${10:result >= 0} \"${11:result must be non-negative}\"",
+      "        uses    ${12:pure}",
+      "    }",
+      "}"
+    ],
+    "description": "Create a sealed Ube contract"
+  },
+  "Ube Unit": {
+    "prefix": "unit",
+    "body": [
+      "unit ${1:MyUnit} {",
+      "    summary    \"${2:Single-file logic unit description.}\"",
+      "    tags       #${3:domain}",
+      "    implements ${4:MyContract}",
+      "}",
+      "",
+      "fn ${5:execute}(${6:input: i32}) -> ${7:i32} {",
+      "    intent \"${8:Explain the goal of this function.}\"",
+      "    uses   ${9:pure}",
+      "    entry  ${10:start}",
+      "",
+      "    step ${10:start} \"${11:Describe what this step does}\" #${12:core}",
+      "        (${6:input: i32}) -> ${7:i32}",
+      "    {",
+      "        done ${13:input}",
+      "    }",
+      "}",
+      "",
+      "verify \"${14:basic contract check}\" {",
+      "    assert ${5:execute}(${15:1}) == ${16:1} \"${17:expected matching output}\"",
+      "}"
+    ],
+    "description": "Create a sealed Ube unit with a typed step and verify block"
+  },
+  "Ube Step": {
+    "prefix": "step",
+    "body": [
+      "step ${1:step_id} \"${2:Plain English summary}\" #${3:tag}",
+      "    (${4:x: i32})",
+      "{",
+      "    ${5:next target(x)}",
+      "}"
+    ],
+    "description": "Add a typed execution-flow step"
+  },
+  "Ube Repeat": {
+    "prefix": "repeat",
+    "body": [
+      "repeat ${1:loop_label} \"${2:Describe loop state transition}\"",
+      "    (${3:acc: i64 = 0, idx: usize = 0}) -> ${4:i64}",
+      "{",
+      "    branch ${5:idx >= len(items)} {",
+      "        true  => finish ${6:acc}",
+      "        false => again(${7:acc, idx + 1})",
+      "    }",
+      "}"
+    ],
+    "description": "Create an explicit state-typed repeat loop"
+  },
+  "Ube Branch": {
+    "prefix": "branch",
+    "body": [
+      "branch ${1:cond} {",
+      "    true  => ${2:next on_true()}",
+      "    false => ${3:fail \"error message\"}",
+      "}"
+    ],
+    "description": "Create a typed two-arm branch transition"
+  },
+  "Ube Verify": {
+    "prefix": "verify",
+    "body": [
+      "verify \"${1:test description}\" {",
+      "    assert ${2:true} \"${3:assertion message}\"",
+      "}"
+    ],
+    "description": "Add an embedded unit verify test"
+  }
+}

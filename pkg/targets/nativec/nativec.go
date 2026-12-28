@@ -2,377 +2,105 @@ package nativec
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/ube-lang/ube-native/pkg/ast"
+	"github.com/ube-lang/ube-native/pkg/typecheck"
 )
 
 type Options struct {
 	EmitLineDirectives bool
-	SharedLib          bool
 	Release            bool
-	IsDev              bool
-}
-
-type ExtraFile struct {
-	Name string
-	Code string
+	Trace              bool
+	Verify             bool
 }
 
 type Output struct {
-	HeaderName string
-	HeaderCode string
 	SourceName string
 	SourceCode string
-	ExtraFiles []ExtraFile // imported module .h/.c files in dependency order
 }
 
-type modCtx struct {
-	prefix         string // empty for root package
-	importPrefixes map[string]string
-	localTypes     map[string]bool
-	localEnums     map[string]bool
-	localFuncs     map[string]bool
-	localConsts    map[string]bool
-	externSyms     map[string]bool
+type cGen struct {
+	cp            *typecheck.CheckedProject
+	opts          Options
+	slices        map[string]string
+	results       map[string]string
+	optionals     map[string]string
+	typeDecls     []string
+	varTypes      map[string]ast.TypeExpr
+	ptrVars       map[string]bool
+	curUnit       string
+	curFn         *ast.FnDecl
+	curContractFn *ast.ContractFnDecl
+	curRepeat     *ast.RepeatExpr
+	tmpCounter    int
 }
 
-func buildModCtx(prog *ast.Program, prefix string) *modCtx {
-	mc := &modCtx{
-		prefix:         prefix,
-		importPrefixes: make(map[string]string),
-		localTypes:     make(map[string]bool),
-		localEnums:     make(map[string]bool),
-		localFuncs:     make(map[string]bool),
-		localConsts:    make(map[string]bool),
-		externSyms:     make(map[string]bool),
-	}
-	for _, imp := range prog.Imports {
-		if imp.Prefix != "" {
-			mc.importPrefixes[imp.EffectiveAlias()] = imp.Prefix
-		}
-	}
-	for _, d := range prog.Decls {
-		switch x := d.(type) {
-		case *ast.StructDecl:
-			if x.ExternC {
-				mc.externSyms[x.Name] = true
-			} else {
-				mc.localTypes[x.Name] = true
-			}
-		case *ast.EnumDecl:
-			mc.localTypes[x.Name] = true
-			mc.localEnums[x.Name] = true
-		case *ast.FnDecl:
-			if x.Receiver == nil {
-				if x.ExternC {
-					mc.externSyms[x.Name] = true
-				} else {
-					mc.localFuncs[x.Name] = true
-				}
-			}
-		case *ast.ConstDecl:
-			mc.localConsts[x.Name] = true
-		}
-	}
-	return mc
-}
-
-func (mc *modCtx) prefixSym(name string) string {
-	if mc == nil || mc.prefix == "" || mc.externSyms[name] {
-		return name
-	}
-	return mc.prefix + "_" + name
-}
-
-func (mc *modCtx) typeName(name string) string {
-	if mc != nil && mc.localTypes[name] && mc.prefix != "" {
-		return mc.prefix + "_" + name
-	}
-	return name
-}
-
-func (mc *modCtx) mapType(t ast.TypeExpr, loan ast.LoanKind) string {
-	if t == nil {
-		return "void"
-	}
-	base := ""
-	switch x := t.(type) {
-	case *ast.NamedType:
-		if x.Namespace != "" && mc != nil {
-			if p, ok := mc.importPrefixes[x.Namespace]; ok {
-				base = p + "_" + x.Name
-			} else {
-				base = x.Namespace + "_" + x.Name
-			}
-		} else {
-			switch x.Name {
-			case "i8":
-				base = "int8_t"
-			case "i16":
-				base = "int16_t"
-			case "i32":
-				base = "int32_t"
-			case "i64":
-				base = "int64_t"
-			case "u8":
-				base = "uint8_t"
-			case "u16":
-				base = "uint16_t"
-			case "u32":
-				base = "uint32_t"
-			case "u64":
-				base = "uint64_t"
-			case "usize":
-				base = "size_t"
-			case "isize":
-				base = "ptrdiff_t"
-			case "f32":
-				base = "float"
-			case "f64":
-				base = "double"
-			case "bool":
-				base = "bool"
-			case "string":
-				base = "ube_str"
-			default:
-				base = mc.typeName(x.Name)
-			}
-		}
-	case *ast.SliceType:
-		base = mc.mapType(x.Elem, ast.LoanNone) + "*"
-	case *ast.LoanType:
-		return mc.mapType(x.Inner, x.Kind)
-	default:
-		base = "int32_t"
-	}
-	switch loan {
-	case ast.LoanView:
-		return "const " + base + "*"
-	case ast.LoanMut:
-		return base + "*"
-	default:
-		return base
-	}
-}
-
-func collectDepImports(prog *ast.Program) []*ast.ImportDecl {
-	seen := make(map[*ast.Program]bool)
-	seen[prog] = true
-	var out []*ast.ImportDecl
-	var visit func(p *ast.Program)
-	visit = func(p *ast.Program) {
-		for _, imp := range p.Imports {
-			if imp.Program == nil || seen[imp.Program] {
-				continue
-			}
-			seen[imp.Program] = true
-			visit(imp.Program)
-			out = append(out, imp)
-		}
-	}
-	visit(prog)
-	return out
-}
-
-// Emit generates a C11 header and source file for a single package, plus
-// `.h`/`.c` ExtraFiles for any loaded imported modules.
-func Emit(prog *ast.Program, opts Options) Output {
-	pkg := prog.Package
-	if pkg == "" {
-		pkg = "main"
-	}
-
-	deps := collectDepImports(prog)
-	var extras []ExtraFile
-	for _, imp := range deps {
-		depOut := emitUnit(imp.Program, imp.Prefix, imp.Prefix, opts)
-		extras = append(extras,
-			ExtraFile{Name: depOut.HeaderName, Code: depOut.HeaderCode},
-			ExtraFile{Name: depOut.SourceName, Code: depOut.SourceCode},
-		)
-	}
-
-	rootOut := emitUnit(prog, pkg, "", opts)
-	rootOut.ExtraFiles = extras
-	return rootOut
-}
-
-func emitUnit(prog *ast.Program, unitName string, prefix string, opts Options) Output {
-	g := &gen{
+// Emit generates a single self-contained ISO C11 file with contract vtables,
+// forward-label typed steps, runtime require/ensure traps, and optional trace hooks.
+func Emit(cp *typecheck.CheckedProject, opts Options) Output {
+	g := &cGen{
+		cp:        cp,
 		opts:      opts,
-		ctx:       buildModCtx(prog, prefix),
-		structs:   make(map[string]*ast.StructDecl),
-		structCtx: make(map[string]*modCtx),
-		enums:     make(map[string]*ast.EnumDecl),
-		enumCtx:   make(map[string]*modCtx),
-		methods:   make(map[string]*ast.FnDecl),
-		methodCtx: make(map[string]*modCtx),
-		fnRet:     make(map[string]string),
-		varTypes:  make(map[string]string),
-		localVars: make(map[string]bool),
+		slices:    make(map[string]string),
+		results:   make(map[string]string),
+		optionals: make(map[string]string),
+		varTypes:  make(map[string]ast.TypeExpr),
+		ptrVars:   make(map[string]bool),
 	}
 
-	// Register imported modules' symbols so cross-module types, methods, enums, and calls resolve.
-	for _, imp := range collectDepImports(prog) {
-		dmc := buildModCtx(imp.Program, imp.Prefix)
-		g.registerDecls(imp.Program, dmc)
-	}
-	g.registerDecls(prog, g.ctx)
-
-	hdr := g.emitHeader(prog, unitName)
-	src := g.emitSource(prog, unitName)
-	return Output{
-		HeaderName: unitName + ".h",
-		HeaderCode: hdr,
-		SourceName: unitName + ".c",
-		SourceCode: src,
-	}
-}
-
-func (g *gen) registerDecls(prog *ast.Program, mc *modCtx) {
-	for _, d := range prog.Decls {
-		switch x := d.(type) {
-		case *ast.StructDecl:
-			cName := mc.typeName(x.Name)
-			g.structs[cName] = x
-			g.structCtx[cName] = mc
-		case *ast.EnumDecl:
-			cName := mc.typeName(x.Name)
-			g.enums[cName] = x
-			g.enumCtx[cName] = mc
-		case *ast.FnDecl:
-			if x.Receiver != nil {
-				cRecv := mc.typeName(x.Receiver.TypeName)
-				key := cRecv + "." + x.Name
-				g.methods[key] = x
-				g.methodCtx[key] = mc
-				g.fnRet[key] = mc.mapType(x.ReturnType, ast.LoanNone)
-			} else {
-				key := mc.prefixSym(x.Name)
-				g.fnRet[key] = mc.mapType(x.ReturnType, ast.LoanNone)
-			}
-		}
-	}
-}
-
-type gen struct {
-	opts      Options
-	ctx       *modCtx
-	structs   map[string]*ast.StructDecl
-	structCtx map[string]*modCtx
-	enums     map[string]*ast.EnumDecl
-	enumCtx   map[string]*modCtx
-	methods   map[string]*ast.FnDecl
-	methodCtx map[string]*modCtx
-	fnRet     map[string]string
-	varTypes  map[string]string
-	ptrVars   map[string]bool
-	localVars map[string]bool
-}
-
-func (g *gen) lineDirective(sb *strings.Builder, sp ast.Span) {
-	if g.opts.EmitLineDirectives && sp.File != "" && sp.Line > 0 {
-		fmt.Fprintf(sb, "#line %d %q\n", sp.Line, sp.File)
-	}
-}
-
-func (g *gen) emitHeader(prog *ast.Program, unitName string) string {
 	var sb strings.Builder
-	guard := strings.ToUpper(ast.SanitizeIdent(unitName)) + "_UBE_H"
-	fmt.Fprintf(&sb, "#ifndef %s\n#define %s\n\n", guard, guard)
-	sb.WriteString("#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <stdio.h>\n#include <string.h>\n#include <math.h>\n\n")
-
-	devVal := 0
-	if g.opts.IsDev {
-		devVal = 1
-	}
-	fmt.Fprintf(&sb, "#ifndef UBE_DEV\n#define UBE_DEV %d\n#endif\n\n", devVal)
-
-	// Core Ube Native ABI types: 64-bit native layout matching C and Rust slice idioms.
-	sb.WriteString("#ifndef UBE_STR_DEFINED\n#define UBE_STR_DEFINED\n")
+	sb.WriteString("/* Generated by ube 0.0.1-alpha (C11 target) */\n")
+	sb.WriteString("#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <stdio.h>\n#include <string.h>\n\n")
 	sb.WriteString("typedef struct ube_str { const char* ptr; size_t len; } ube_str;\n")
-	sb.WriteString("#endif\n")
-	sb.WriteString("#ifndef UBE_PRINT_HELPERS\n#define UBE_PRINT_HELPERS\n")
 	sb.WriteString("static inline ube_str ube_str_lit(const char* s) { return (ube_str){ s, strlen(s) }; }\n")
 	sb.WriteString("static inline void ube_println(ube_str s) { fwrite(s.ptr, 1, s.len, stdout); fputc('\\n', stdout); }\n")
 	sb.WriteString("static inline void ube_println_i32(int32_t v) { printf(\"%d\\n\", v); }\n")
-	sb.WriteString("static inline void ube_println_u32(uint32_t v) { printf(\"%u\\n\", v); }\n")
 	sb.WriteString("static inline void ube_println_i64(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n")
 	sb.WriteString("static inline void ube_println_u64(uint64_t v) { printf(\"%llu\\n\", (unsigned long long)v); }\n")
 	sb.WriteString("static inline void ube_println_f32(float v) { printf(\"%g\\n\", v); }\n")
 	sb.WriteString("static inline void ube_println_f64(double v) { printf(\"%g\\n\", v); }\n")
 	sb.WriteString("static inline void ube_println_bool(bool v) { puts(v ? \"true\" : \"false\"); }\n")
-	sb.WriteString("#endif\n\n")
 
-	// Include headers for direct imported modules.
-	included := make(map[string]bool)
-	for _, imp := range prog.Imports {
-		if imp.Program != nil && imp.Prefix != "" && !included[imp.Prefix] {
-			included[imp.Prefix] = true
-			fmt.Fprintf(&sb, "#include \"%s.h\"\n", imp.Prefix)
-		}
-	}
-	if len(included) > 0 {
-		sb.WriteString("\n")
-	}
-
-	// Forward declarations for structs and enums
-	for _, d := range prog.Decls {
-		switch x := d.(type) {
-		case *ast.StructDecl:
-			if len(x.TypeParams) > 0 {
-				continue
-			}
-			cName := g.ctx.typeName(x.Name)
-			fmt.Fprintf(&sb, "typedef struct %s %s;\n", cName, cName)
-		case *ast.EnumDecl:
-			if len(x.TypeParams) > 0 {
-				continue
-			}
-			cName := g.ctx.typeName(x.Name)
-			fmt.Fprintf(&sb, "typedef struct %s %s;\n", cName, cName)
-		}
+	if opts.Trace {
+		sb.WriteString("\nstatic FILE* _ube_trace_fp = NULL;\n")
+		sb.WriteString("static void _ube_trace_open(void) {\n    const char* p = getenv(\"UBE_TRACE\");\n    if (!p || !*p) p = \".ube-trace.jsonl\";\n    _ube_trace_fp = fopen(p, \"w\");\n}\n")
+		sb.WriteString("static void _ube_trace_step(const char* u, const char* f, const char* s) {\n    if (_ube_trace_fp) { fprintf(_ube_trace_fp, \"{\\\"event\\\":\\\"step\\\",\\\"unit\\\":\\\"%s\\\",\\\"fn\\\":\\\"%s\\\",\\\"step\\\":\\\"%s\\\"}\\n\", u, f, s); fflush(_ube_trace_fp); }\n}\n")
+		sb.WriteString("static void _ube_trace_close(void) { if (_ube_trace_fp) { fclose(_ube_trace_fp); _ube_trace_fp = NULL; } }\n")
 	}
 	sb.WriteString("\n")
 
-	// Full struct definitions (C-compatible ABI layout by default)
-	for _, d := range prog.Decls {
-		s, ok := d.(*ast.StructDecl)
-		if !ok || len(s.TypeParams) > 0 {
-			continue
-		}
-		if s.ExternC && len(s.Fields) == 0 {
-			continue // layout comes from the host C header / ABI contract
-		}
-		cName := g.ctx.typeName(s.Name)
-		g.lineDirective(&sb, s.Span)
-		fmt.Fprintf(&sb, "struct %s {\n", cName)
+	structNames := sortedStructKeys(cp.Structs)
+	for _, n := range structNames {
+		fmt.Fprintf(&sb, "typedef struct %s %s;\n", n, n)
+	}
+	enumNames := sortedEnumKeys(cp.Enums)
+	for _, n := range enumNames {
+		fmt.Fprintf(&sb, "typedef struct %s %s;\n", n, n)
+	}
+	sb.WriteString("\n")
+
+	for _, n := range structNames {
+		s := cp.Structs[n]
+		fmt.Fprintf(&sb, "struct %s {\n", s.Name)
 		for _, f := range s.Fields {
-			fmt.Fprintf(&sb, "    %s %s;\n", g.ctx.mapType(f.Type, ast.LoanNone), f.Name)
+			fmt.Fprintf(&sb, "    %s %s;\n", g.mapType(f.Type, ast.LoanNone), f.Name)
 		}
 		sb.WriteString("};\n\n")
 	}
 
-	// Tagged union enums
-	for _, d := range prog.Decls {
-		e, ok := d.(*ast.EnumDecl)
-		if !ok || len(e.TypeParams) > 0 {
-			continue
-		}
-		cName := g.ctx.typeName(e.Name)
-		g.lineDirective(&sb, e.Span)
-		fmt.Fprintf(&sb, "typedef enum {\n")
+	for _, n := range enumNames {
+		e := cp.Enums[n]
+		sb.WriteString("typedef enum {\n")
 		for i, v := range e.Variants {
-			fmt.Fprintf(&sb, "    %s_%s = %d,\n", cName, v.Name, i)
+			fmt.Fprintf(&sb, "    %s_%s = %d,\n", e.Name, v.Name, i)
 		}
-		fmt.Fprintf(&sb, "} %s_Tag;\n\n", cName)
-		fmt.Fprintf(&sb, "struct %s {\n    %s_Tag tag;\n", cName, cName)
+		fmt.Fprintf(&sb, "} %s_Tag;\nstruct %s {\n    %s_Tag tag;\n", e.Name, e.Name, e.Name)
 		hasPayload := false
 		for _, v := range e.Variants {
 			if len(v.Fields) > 0 {
 				hasPayload = true
-				break
 			}
 		}
 		if hasPayload {
@@ -383,7 +111,7 @@ func (g *gen) emitHeader(prog *ast.Program, unitName string) string {
 				}
 				sb.WriteString("        struct { ")
 				for fi, ft := range v.Fields {
-					fmt.Fprintf(&sb, "%s _%d; ", g.ctx.mapType(ft, ast.LoanNone), fi)
+					fmt.Fprintf(&sb, "%s _%d; ", g.mapType(ft, ast.LoanNone), fi)
 				}
 				fmt.Fprintf(&sb, "} %s;\n", v.Name)
 			}
@@ -392,401 +120,618 @@ func (g *gen) emitHeader(prog *ast.Program, unitName string) string {
 		sb.WriteString("};\n\n")
 	}
 
-	// Constants
-	for _, d := range prog.Decls {
-		cd, ok := d.(*ast.ConstDecl)
-		if !ok {
-			continue
+	g.prescanTypes()
+	for _, td := range g.typeDecls {
+		sb.WriteString(td)
+		sb.WriteString("\n")
+	}
+	sb.WriteString("\n")
+
+	cnames := sortedContractKeys(cp.Contracts)
+	for _, cn := range cnames {
+		c := cp.Contracts[cn]
+		fmt.Fprintf(&sb, "/* contract %s: %s */\ntypedef struct %s_VTable {\n", c.Name, sanitizeComment(c.Summary), c.Name)
+		for _, cf := range c.Fns {
+			ret := g.mapType(cf.ReturnType, ast.LoanNone)
+			var params []string
+			for _, p := range cf.Params {
+				params = append(params, g.mapType(p.Type, p.Loan))
+			}
+			if len(params) == 0 {
+				params = []string{"void"}
+			}
+			fmt.Fprintf(&sb, "    %s (*%s)(%s);\n", ret, cf.Name, strings.Join(params, ", "))
 		}
-		cName := g.ctx.prefixSym(cd.Name)
-		if sl, ok := cd.Value.(*ast.StringLit); ok {
-			fmt.Fprintf(&sb, "static const ube_str %s = { %q, %d };\n", cName, sl.Value, len(sl.Value))
-			continue
-		}
-		fmt.Fprintf(&sb, "static const %s %s = %s;\n", g.inferCType(cd.Type, cd.Value), cName, g.emitExpr(cd.Value))
+		fmt.Fprintf(&sb, "} %s_VTable;\n\n", c.Name)
 	}
 
-	// Forward wrapper prototypes
-	g.emitForwards(&sb, prog, true)
+	unames := sortedUnitKeys(cp.Project.Units)
+	for _, un := range unames {
+		u := cp.Project.Units[un]
+		for _, req := range u.Requires {
+			fmt.Fprintf(&sb, "static const %s_VTable* _dep_%s_%s = NULL;\n", req, u.Name, req)
+		}
+		for _, fn := range cp.Project.UnitPrograms[un].Fns {
+			fmt.Fprintf(&sb, "static %s;\n", g.fnSignature(u.Name, fn))
+		}
+	}
+	sb.WriteString("\n")
 
-	// Function prototypes (including extern "C" declarations)
-	for _, d := range prog.Decls {
-		fn, ok := d.(*ast.FnDecl)
-		if !ok || len(fn.TypeParams) > 0 {
-			continue
+	for _, un := range unames {
+		u := cp.Project.Units[un]
+		up := cp.Project.UnitPrograms[un]
+		g.curUnit = u.Name
+		fmt.Fprintf(&sb, "/* unit %s: %s */\n", u.Name, sanitizeComment(u.Summary))
+		for _, fn := range up.Fns {
+			g.emitFn(&sb, u, fn)
 		}
-		if fn.ExternC && fn.Body != nil {
-			continue
+		if u.Implements != "" {
+			if c := cp.Contracts[u.Implements]; c != nil {
+				fmt.Fprintf(&sb, "static const %s_VTable _vtable_%s = {\n", c.Name, u.Name)
+				for _, cf := range c.Fns {
+					fmt.Fprintf(&sb, "    .%s = %s_%s,\n", cf.Name, u.Name, cf.Name)
+				}
+				sb.WriteString("};\n\n")
+			}
 		}
-		sb.WriteString(g.fnSignature(fn))
-		sb.WriteString(";\n")
+		for vi, v := range up.Verifies {
+			g.emitVerify(&sb, u, v, vi)
+		}
 	}
 
-	sb.WriteString("\n#endif\n")
-	return sb.String()
+	sb.WriteString("static void _ube_world_wire(void) {\n")
+	if cp.Project.World != nil {
+		for _, b := range cp.Project.World.Bindings {
+			for _, n := range b.Needs {
+				fmt.Fprintf(&sb, "    _dep_%s_%s = &_vtable_%s;\n", b.UnitName, n.Contract, n.TargetUnit)
+			}
+		}
+	}
+	sb.WriteString("}\n\n")
+
+	if opts.Verify {
+		sb.WriteString("int main(void) {\n")
+		if opts.Trace {
+			sb.WriteString("    _ube_trace_open();\n")
+		}
+		sb.WriteString("    _ube_world_wire();\n    int _passed = 0;\n")
+		for _, un := range unames {
+			for vi, v := range cp.Project.UnitPrograms[un].Verifies {
+				fmt.Fprintf(&sb, "    printf(\"VERIFY %s :: %%s ... \", %q);\n    _verify_%s_%d();\n    puts(\"PASS\");\n    _passed++;\n", un, v.Name, un, vi)
+			}
+		}
+		if opts.Trace {
+			sb.WriteString("    _ube_trace_close();\n")
+		}
+		sb.WriteString("    printf(\"verified: %d test(s) passed\\n\", _passed);\n    return 0;\n}\n")
+	} else if cp.Project.World != nil && cp.Project.World.EntryFn != "" {
+		w := cp.Project.World
+		entryUnit := w.EntryContract
+		if _, isUnit := cp.Project.Units[entryUnit]; !isUnit {
+			entryUnit = cp.UnitOfContract[entryUnit]
+		}
+		sb.WriteString("int main(void) {\n")
+		if opts.Trace {
+			sb.WriteString("    _ube_trace_open();\n")
+		}
+		sb.WriteString("    _ube_world_wire();\n")
+		if fn, ok := cp.UnitFns[entryUnit+"."+w.EntryFn]; ok && len(fn.Params) == 0 {
+			fmt.Fprintf(&sb, "    (void)%s_%s();\n", entryUnit, w.EntryFn)
+		}
+		if opts.Trace {
+			sb.WriteString("    _ube_trace_close();\n")
+		}
+		sb.WriteString("    return 0;\n}\n")
+	}
+
+	return Output{SourceName: "ube_out.c", SourceCode: sb.String()}
 }
 
-func (g *gen) emitSource(prog *ast.Program, unitName string) string {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "#include \"%s.h\"\n\n", unitName)
-
-	// Emit forward wrapper methods generated from `forward field { m1, m2 }`
-	g.emitForwards(&sb, prog, false)
-
-	// Function definitions
-	for _, d := range prog.Decls {
-		fn, ok := d.(*ast.FnDecl)
-		if !ok || fn.Body == nil || len(fn.TypeParams) > 0 || fn.ExternC {
-			continue
+func (g *cGen) prescanTypes() {
+	reg := func(t ast.TypeExpr) {
+		if t != nil {
+			g.mapType(t, ast.LoanNone)
 		}
-		g.ptrVars = make(map[string]bool)
-		g.varTypes = make(map[string]string)
-		g.localVars = make(map[string]bool)
-		if fn.Receiver != nil && fn.Receiver.Name != "_" {
-			g.varTypes[fn.Receiver.Name] = g.ctx.typeName(fn.Receiver.TypeName)
-			g.localVars[fn.Receiver.Name] = true
-			if fn.Receiver.Loan != ast.LoanNone {
-				g.ptrVars[fn.Receiver.Name] = true
-			}
-		}
-		for _, p := range fn.Params {
-			if p.Name == "_" {
-				continue
-			}
-			g.varTypes[p.Name] = g.ctx.mapType(p.Type, ast.LoanNone)
-			g.localVars[p.Name] = true
-			if p.Loan != ast.LoanNone {
-				g.ptrVars[p.Name] = true
-			}
-		}
-		g.lineDirective(&sb, fn.Span)
-		sb.WriteString(g.fnSignature(fn))
-		sb.WriteString(" {\n")
-		var defers []ast.Expr
-		g.emitBlock(&sb, fn.Body, 1, &defers)
-		for i := len(defers) - 1; i >= 0; i-- {
-			fmt.Fprintf(&sb, "    %s;\n", g.emitExpr(defers[i]))
-		}
-		if g.ctx.prefix == "" && fn.Name == "main" && fn.ReturnType == nil && !g.opts.SharedLib {
-			sb.WriteString("    return 0;\n")
-		}
-		sb.WriteString("}\n\n")
 	}
-
-	return sb.String()
-}
-
-func (g *gen) emitForwards(sb *strings.Builder, prog *ast.Program, protoOnly bool) {
-	for _, d := range prog.Decls {
-		s, ok := d.(*ast.StructDecl)
-		if !ok || len(s.Forwards) == 0 {
-			continue
-		}
-		cStruct := g.ctx.typeName(s.Name)
-		fieldTypes := make(map[string]string)
+	for _, s := range g.cp.Structs {
 		for _, f := range s.Fields {
-			if nt, ok := f.Type.(*ast.NamedType); ok {
-				if nt.Namespace != "" {
-					if p, ok := g.ctx.importPrefixes[nt.Namespace]; ok {
-						fieldTypes[f.Name] = p + "_" + nt.Name
-					} else {
-						fieldTypes[f.Name] = nt.Namespace + "_" + nt.Name
-					}
-				} else {
-					fieldTypes[f.Name] = g.ctx.typeName(nt.Name)
-				}
+			reg(f.Type)
+		}
+	}
+	for _, e := range g.cp.Enums {
+		for _, v := range e.Variants {
+			for _, f := range v.Fields {
+				reg(f)
 			}
 		}
-		for _, fwd := range s.Forwards {
-			ft := fieldTypes[fwd.Field]
-			for _, mname := range fwd.Methods {
-				key := ft + "." + mname
-				target := g.methods[key]
-				if target == nil {
-					continue
-				}
-				tmc := g.methodCtx[key]
-				if tmc == nil {
-					tmc = g.ctx
-				}
-				ret := tmc.mapType(target.ReturnType, ast.LoanNone)
-				recvPtr := ""
-				if target.Receiver != nil && target.Receiver.Loan != ast.LoanNone {
-					recvPtr = "*"
-				}
-				constKw := ""
-				if target.Receiver != nil && target.Receiver.Loan == ast.LoanView {
-					constKw = "const "
-				}
-				fmt.Fprintf(sb, "%s %s_%s(%s%s%s self", ret, cStruct, mname, constKw, cStruct, recvPtr)
-				var callArgs []string
-				if target.Receiver != nil && target.Receiver.Loan != ast.LoanNone {
-					callArgs = append(callArgs, "&self->"+fwd.Field)
-				} else {
-					callArgs = append(callArgs, "self."+fwd.Field)
-				}
-				for i, p := range target.Params {
-					pname := p.Name
-					if pname == "_" {
-						pname = fmt.Sprintf("_unused_%d", i)
-					}
-					fmt.Fprintf(sb, ", %s %s", tmc.mapType(p.Type, p.Loan), pname)
-					callArgs = append(callArgs, pname)
-				}
-				if protoOnly {
-					sb.WriteString(");\n")
-					continue
-				}
-				sb.WriteString(") {\n    ")
-				if target.ReturnType != nil {
-					sb.WriteString("return ")
-				}
-				fmt.Fprintf(sb, "%s_%s(%s);\n}\n\n", ft, mname, strings.Join(callArgs, ", "))
+	}
+	for _, cf := range g.cp.ContractFns {
+		for _, p := range cf.Params {
+			reg(p.Type)
+		}
+		reg(cf.ReturnType)
+	}
+	for _, fn := range g.cp.UnitFns {
+		for _, p := range fn.Params {
+			reg(p.Type)
+		}
+		reg(fn.ReturnType)
+		for _, st := range fn.Steps {
+			for _, p := range st.Inputs {
+				reg(p.Type)
 			}
+			reg(st.Output)
+			g.scanBlockTypes(st.Body)
+		}
+	}
+	for _, up := range g.cp.Project.UnitPrograms {
+		for _, v := range up.Verifies {
+			g.scanBlockTypes(v.Body)
 		}
 	}
 }
 
-func (g *gen) fnSignature(fn *ast.FnDecl) string {
-	var sb strings.Builder
-	if fn.Export {
-		sb.WriteString("#if defined(_WIN32)\n__declspec(dllexport)\n#else\n__attribute__((visibility(\"default\")))\n#endif\n")
+func (g *cGen) scanBlockTypes(blk *ast.BlockStmt) {
+	if blk == nil {
+		return
 	}
-	name := g.ctx.prefixSym(fn.Name)
-	if fn.Receiver != nil {
-		name = g.ctx.typeName(fn.Receiver.TypeName) + "_" + fn.Name
-	}
-	ret := "void"
-	if g.ctx.prefix == "" && fn.Name == "main" && fn.ReturnType == nil && !g.opts.SharedLib {
-		ret = "int"
-	} else if fn.ReturnType != nil {
-		ret = g.ctx.mapType(fn.ReturnType, ast.LoanNone)
-	}
-	fmt.Fprintf(&sb, "%s %s(", ret, name)
-	var params []string
-	if fn.Receiver != nil {
-		r := fn.Receiver
-		rType := g.ctx.typeName(r.TypeName)
-		rName := r.Name
-		if rName == "_" {
-			rName = "_self_unused"
-		}
-		switch r.Loan {
-		case ast.LoanView:
-			params = append(params, fmt.Sprintf("const %s* %s", rType, rName))
-		case ast.LoanMut:
-			params = append(params, fmt.Sprintf("%s* %s", rType, rName))
-		default:
-			params = append(params, fmt.Sprintf("%s %s", rType, rName))
-		}
-	}
-	for i, p := range fn.Params {
-		pname := p.Name
-		if pname == "_" {
-			pname = fmt.Sprintf("_unused_%d", i)
-		}
-		params = append(params, fmt.Sprintf("%s %s", g.ctx.mapType(p.Type, p.Loan), pname))
-	}
-	if len(params) == 0 {
-		sb.WriteString("void")
-	} else {
-		sb.WriteString(strings.Join(params, ", "))
-	}
-	sb.WriteString(")")
-	return sb.String()
-}
-
-func (g *gen) emitBlock(sb *strings.Builder, blk *ast.BlockStmt, indent int, defers *[]ast.Expr) {
-	pad := strings.Repeat("    ", indent)
 	for _, st := range blk.Stmts {
 		switch s := st.(type) {
 		case *ast.LetStmt:
-			g.lineDirective(sb, s.Span)
-			if s.Name == "_" {
-				fmt.Fprintf(sb, "%s(void)(%s);\n", pad, g.emitExpr(s.Value))
+			if s.Type != nil {
+				g.mapType(s.Type, ast.LoanNone)
+			}
+			g.scanExprTypes(s.Value)
+		case *ast.BranchStmt:
+			g.scanBlockTypes(s.Then)
+			g.scanBlockTypes(s.Else)
+		case *ast.RouteStmt:
+			for _, a := range s.Arms {
+				g.scanBlockTypes(a.Body)
+			}
+		case *ast.IfStmt:
+			g.scanBlockTypes(s.Then)
+			if eb, ok := s.Else.(*ast.BlockStmt); ok {
+				g.scanBlockTypes(eb)
+			}
+		case *ast.DoneStmt:
+			g.scanExprTypes(s.Value)
+		}
+	}
+}
+
+func (g *cGen) scanExprTypes(expr ast.Expr) {
+	if rep, ok := expr.(*ast.RepeatExpr); ok {
+		for _, st := range rep.States {
+			g.mapType(st.Type, ast.LoanNone)
+		}
+		if rep.ReturnType != nil {
+			g.mapType(rep.ReturnType, ast.LoanNone)
+		}
+		g.scanBlockTypes(rep.Body)
+	}
+}
+
+func (g *cGen) mapType(t ast.TypeExpr, loan ast.LoanKind) string {
+	if t == nil {
+		return "void"
+	}
+	switch x := t.(type) {
+	case *ast.LoanType:
+		return g.mapType(x.Inner, x.Kind)
+	case *ast.SliceType:
+		elem := g.mapType(x.Elem, ast.LoanNone)
+		name, ok := g.slices[elem]
+		if !ok {
+			name = "ube_slice_" + ast.SanitizeIdent(elem)
+			g.slices[elem] = name
+			g.typeDecls = append(g.typeDecls, fmt.Sprintf("typedef struct %s { const %s* ptr; size_t len; } %s;", name, elem, name))
+		}
+		return name
+	case *ast.OptionalType:
+		inner := g.mapType(x.Inner, ast.LoanNone)
+		name, ok := g.optionals[inner]
+		if !ok {
+			name = "ube_opt_" + ast.SanitizeIdent(inner)
+			g.optionals[inner] = name
+			g.typeDecls = append(g.typeDecls, fmt.Sprintf("typedef struct %s { bool has_val; %s val; } %s;", name, inner, name))
+		}
+		return name
+	case *ast.ResultType:
+		okC := g.mapType(x.Ok, ast.LoanNone)
+		errC := g.mapType(x.Err, ast.LoanNone)
+		key := okC + "__" + errC
+		name, ok := g.results[key]
+		if !ok {
+			name = "ube_res_" + ast.SanitizeIdent(okC) + "_" + ast.SanitizeIdent(errC)
+			g.results[key] = name
+			g.typeDecls = append(g.typeDecls, fmt.Sprintf("typedef struct %s { bool is_ok; union { %s ok; %s err; }; } %s;", name, okC, errC, name))
+		}
+		return name
+	case *ast.NamedType:
+		base := ""
+		switch x.Name {
+		case "i8":
+			base = "int8_t"
+		case "i16":
+			base = "int16_t"
+		case "i32", "$int":
+			base = "int32_t"
+		case "i64":
+			base = "int64_t"
+		case "u8":
+			base = "uint8_t"
+		case "u16":
+			base = "uint16_t"
+		case "u32":
+			base = "uint32_t"
+		case "u64":
+			base = "uint64_t"
+		case "usize":
+			base = "size_t"
+		case "isize":
+			base = "ptrdiff_t"
+		case "f32", "$float":
+			base = "float"
+		case "f64":
+			base = "double"
+		case "bool":
+			base = "bool"
+		case "string":
+			base = "ube_str"
+		default:
+			base = x.Name
+		}
+		if loan == ast.LoanView && base != "ube_str" {
+			return "const " + base + "*"
+		}
+		if loan == ast.LoanMut {
+			return base + "*"
+		}
+		return base
+	default:
+		return "int32_t"
+	}
+}
+
+func (g *cGen) fnSignature(unitName string, fn *ast.FnDecl) string {
+	ret := g.mapType(fn.ReturnType, ast.LoanNone)
+	var params []string
+	for i, p := range fn.Params {
+		pn := p.Name
+		if pn == "_" {
+			pn = fmt.Sprintf("_unused_%d", i)
+		}
+		params = append(params, fmt.Sprintf("%s %s", g.mapType(p.Type, p.Loan), pn))
+	}
+	if len(params) == 0 {
+		params = []string{"void"}
+	}
+	return fmt.Sprintf("%s %s_%s(%s)", ret, unitName, fn.Name, strings.Join(params, ", "))
+}
+
+func (g *cGen) emitFn(sb *strings.Builder, u *ast.UnitDecl, fn *ast.FnDecl) {
+	g.curFn = fn
+	g.curContractFn = g.cp.ContractFns[u.Implements+"."+fn.Name]
+	g.varTypes = make(map[string]ast.TypeExpr)
+	g.ptrVars = make(map[string]bool)
+	g.tmpCounter = 0
+
+	fmt.Fprintf(sb, "/* intent: %s */\nstatic %s {\n", sanitizeComment(fn.Intent), g.fnSignature(u.Name, fn))
+
+	if !g.opts.Release && g.curContractFn != nil {
+		for _, p := range fn.Params {
+			g.varTypes[p.Name] = p.Type
+			if p.Loan != ast.LoanNone && !isSliceOrString(p.Type) {
+				g.ptrVars[p.Name] = true
+			}
+		}
+		for _, req := range g.curContractFn.Requires {
+			msg := req.Message
+			if msg == "" {
+				msg = "precondition failed"
+			}
+			fmt.Fprintf(sb, "    if (!(%s)) { fprintf(stderr, \"CONTRACT REQUIRE FAIL (%s::%s): %%s\\n\", %q); exit(1); }\n", g.emitExpr(req.Cond), u.Name, fn.Name, msg)
+		}
+	}
+
+	for _, st := range fn.Steps {
+		for i, in := range st.Inputs {
+			fmt.Fprintf(sb, "    %s _in_%s_%d = {0};\n", g.mapType(in.Type, in.Loan), st.ID, i)
+		}
+	}
+	if fn.EntryStep != "" {
+		for _, st := range fn.Steps {
+			if st.ID == fn.EntryStep && len(st.Inputs) == len(fn.Params) {
+				for i, p := range fn.Params {
+					fmt.Fprintf(sb, "    _in_%s_%d = %s;\n", st.ID, i, p.Name)
+				}
+			}
+		}
+		fmt.Fprintf(sb, "    goto step_%s;\n\n", fn.EntryStep)
+	}
+
+	for _, st := range fn.Steps {
+		g.varTypes = make(map[string]ast.TypeExpr)
+		g.ptrVars = make(map[string]bool)
+		fmt.Fprintf(sb, "    /* step %s: %s */\nstep_%s: ;\n    {\n", st.ID, sanitizeComment(st.Summary), st.ID)
+		if g.opts.Trace {
+			fmt.Fprintf(sb, "        _ube_trace_step(%q, %q, %q);\n", u.Name, fn.Name, st.ID)
+		}
+		for i, in := range st.Inputs {
+			g.varTypes[in.Name] = in.Type
+			if in.Loan != ast.LoanNone && !isSliceOrString(in.Type) {
+				g.ptrVars[in.Name] = true
+			}
+			fmt.Fprintf(sb, "        %s %s = _in_%s_%d;\n", g.mapType(in.Type, in.Loan), in.Name, st.ID, i)
+		}
+		g.emitBlock(sb, st.Body, 2)
+		sb.WriteString("    }\n\n")
+	}
+
+	sb.WriteString("}\n\n")
+	g.curFn = nil
+	g.curContractFn = nil
+}
+
+func (g *cGen) emitVerify(sb *strings.Builder, u *ast.UnitDecl, v *ast.VerifyDecl, idx int) {
+	g.curFn = nil
+	g.curContractFn = nil
+	g.curRepeat = nil
+	g.varTypes = make(map[string]ast.TypeExpr)
+	g.ptrVars = make(map[string]bool)
+	g.tmpCounter = 0
+
+	fmt.Fprintf(sb, "static void _verify_%s_%d(void) {\n", u.Name, idx)
+	g.emitBlock(sb, v.Body, 1)
+	sb.WriteString("}\n\n")
+}
+
+func (g *cGen) emitBlock(sb *strings.Builder, blk *ast.BlockStmt, indent int) {
+	if blk == nil {
+		return
+	}
+	pad := strings.Repeat("    ", indent)
+	for _, stmt := range blk.Stmts {
+		switch s := stmt.(type) {
+		case *ast.LetStmt:
+			if rep, ok := s.Value.(*ast.RepeatExpr); ok {
+				g.emitRepeatBinding(sb, s.Name, s.Type, rep, false, indent)
 				continue
 			}
-			typ := g.inferCType(s.Type, s.Value)
+			if tr, ok := s.Value.(*ast.TryExpr); ok {
+				if rep, ok := tr.Expr.(*ast.RepeatExpr); ok {
+					g.emitRepeatBinding(sb, s.Name, s.Type, rep, true, indent)
+					continue
+				}
+				tmp := g.nextTmp()
+				innerExpr := g.emitExpr(tr.Expr)
+				innerType := g.inferType(tr.Expr)
+				fmt.Fprintf(sb, "%s%s %s = %s;\n", pad, g.mapType(innerType, ast.LoanNone), tmp, innerExpr)
+				if rt, ok := innerType.(*ast.ResultType); ok && g.curFn != nil {
+					retC := g.mapType(g.curFn.ReturnType, ast.LoanNone)
+					fmt.Fprintf(sb, "%sif (!%s.is_ok) { return (%s){ .is_ok = false, .err = %s.err }; }\n", pad, tmp, retC, tmp)
+					okT := rt.Ok
+					if s.Type != nil {
+						okT = s.Type
+					}
+					g.varTypes[s.Name] = okT
+					fmt.Fprintf(sb, "%s%s %s = %s.ok;\n", pad, g.mapType(okT, ast.LoanNone), s.Name, tmp)
+					continue
+				}
+			}
+			typ := s.Type
+			if typ == nil {
+				typ = g.inferType(s.Value)
+			}
+			valCode := g.emitExprAs(s.Value, typ)
+			if s.Name == "_" {
+				fmt.Fprintf(sb, "%s(void)(%s);\n", pad, valCode)
+				continue
+			}
 			g.varTypes[s.Name] = typ
-			g.localVars[s.Name] = true
+			mut := "const "
 			if s.Mutable {
-				fmt.Fprintf(sb, "%s%s %s = %s;\n", pad, typ, s.Name, g.emitExpr(s.Value))
-			} else {
-				fmt.Fprintf(sb, "%sconst %s %s = %s;\n", pad, typ, s.Name, g.emitExpr(s.Value))
+				mut = ""
 			}
+			fmt.Fprintf(sb, "%s%s%s %s = %s;\n", pad, mut, g.mapType(typ, ast.LoanNone), s.Name, valCode)
 		case *ast.AssignStmt:
-			g.lineDirective(sb, s.Span)
 			fmt.Fprintf(sb, "%s%s %s %s;\n", pad, g.emitExpr(s.Target), s.Op, g.emitExpr(s.Value))
-		case *ast.DeferStmt:
-			*defers = append(*defers, s.Expr)
-		case *ast.ReturnStmt:
-			for i := len(*defers) - 1; i >= 0; i-- {
-				fmt.Fprintf(sb, "%s%s;\n", pad, g.emitExpr((*defers)[i]))
+		case *ast.AssertStmt:
+			msg := s.Message
+			if msg == "" {
+				msg = "assertion failed"
 			}
-			if s.Value != nil {
-				fmt.Fprintf(sb, "%sreturn %s;\n", pad, g.emitExpr(s.Value))
-			} else {
-				fmt.Fprintf(sb, "%sreturn;\n", pad)
-			}
+			fmt.Fprintf(sb, "%sif (!(%s)) { fprintf(stderr, \"ASSERT FAIL %s:%d: %s\\n\"); exit(1); }\n", pad, g.emitExpr(s.Cond), cEscape(s.Span.File), s.Span.Line, cEscape(msg))
 		case *ast.ExprStmt:
-			g.lineDirective(sb, s.Span)
 			fmt.Fprintf(sb, "%s%s;\n", pad, g.emitExpr(s.Expr))
 		case *ast.IfStmt:
 			fmt.Fprintf(sb, "%sif (%s) {\n", pad, g.emitExpr(s.Cond))
-			g.emitBlock(sb, s.Then, indent+1, defers)
-			if s.Else != nil {
-				if eb, ok := s.Else.(*ast.BlockStmt); ok {
-					fmt.Fprintf(sb, "%s} else {\n", pad)
-					g.emitBlock(sb, eb, indent+1, defers)
-					fmt.Fprintf(sb, "%s}\n", pad)
-				} else if ei, ok := s.Else.(*ast.IfStmt); ok {
-					fmt.Fprintf(sb, "%s} else ", pad)
-					g.emitBlock(sb, &ast.BlockStmt{Stmts: []ast.Stmt{ei}}, 0, defers)
-				}
-			} else {
-				fmt.Fprintf(sb, "%s}\n", pad)
+			g.emitBlock(sb, s.Then, indent+1)
+			if eb, ok := s.Else.(*ast.BlockStmt); ok {
+				fmt.Fprintf(sb, "%s} else {\n", pad)
+				g.emitBlock(sb, eb, indent+1)
 			}
-		case *ast.WhileStmt:
-			fmt.Fprintf(sb, "%swhile (%s) {\n", pad, g.emitExpr(s.Cond))
-			g.emitBlock(sb, s.Body, indent+1, defers)
 			fmt.Fprintf(sb, "%s}\n", pad)
-		case *ast.BreakStmt:
-			fmt.Fprintf(sb, "%sbreak;\n", pad)
-		case *ast.ContinueStmt:
-			fmt.Fprintf(sb, "%scontinue;\n", pad)
-		case *ast.MatchStmt:
+		case *ast.NextStmt:
+			for i, a := range s.Args {
+				fmt.Fprintf(sb, "%s_in_%s_%d = %s;\n", pad, s.Target, i, g.emitExpr(a))
+			}
+			fmt.Fprintf(sb, "%sgoto step_%s;\n", pad, s.Target)
+		case *ast.BranchStmt:
+			fmt.Fprintf(sb, "%sif (%s) {\n", pad, g.emitExpr(s.Cond))
+			g.emitBlock(sb, s.Then, indent+1)
+			fmt.Fprintf(sb, "%s} else {\n", pad)
+			g.emitBlock(sb, s.Else, indent+1)
+			fmt.Fprintf(sb, "%s}\n", pad)
+		case *ast.RouteStmt:
 			subj := g.emitExpr(s.Subject)
 			fmt.Fprintf(sb, "%sswitch ((%s).tag) {\n", pad, subj)
 			for _, arm := range s.Arms {
-				if arm.Pattern.IsWildcard {
+				if arm.IsWildcard {
 					fmt.Fprintf(sb, "%sdefault: {\n", pad)
 				} else {
-					cEnum := g.resolveEnumName(arm.Pattern.EnumName)
-					fmt.Fprintf(sb, "%scase %s_%s: {\n", pad, cEnum, arm.Pattern.Variant)
-					emc := g.enumCtx[cEnum]
-					if emc == nil {
-						emc = g.ctx
-					}
-					for bi, b := range arm.Pattern.Bindings {
-						if b == "_" {
-							continue
-						}
-						bt := "int32_t"
-						if ed, ok := g.enums[cEnum]; ok {
-							for _, v := range ed.Variants {
-								if v.Name == arm.Pattern.Variant && bi < len(v.Fields) {
-									bt = emc.mapType(v.Fields[bi], ast.LoanNone)
-									break
+					fmt.Fprintf(sb, "%scase %s_%s: {\n", pad, arm.EnumName, arm.Variant)
+					if ed, ok := g.cp.Enums[arm.EnumName]; ok {
+						for _, v := range ed.Variants {
+							if v.Name == arm.Variant {
+								for bi, b := range arm.Bindings {
+									if b != "_" && bi < len(v.Fields) {
+										g.varTypes[b] = v.Fields[bi]
+										fmt.Fprintf(sb, "%s    %s %s = (%s).data.%s._%d;\n", pad, g.mapType(v.Fields[bi], ast.LoanNone), b, subj, arm.Variant, bi)
+									}
 								}
 							}
 						}
-						g.varTypes[b] = bt
-						g.localVars[b] = true
-						fmt.Fprintf(sb, "%s    %s %s = (%s).data.%s._%d;\n", pad, bt, b, subj, arm.Pattern.Variant, bi)
 					}
 				}
-				g.emitBlock(sb, arm.Body, indent+1, defers)
+				g.emitBlock(sb, arm.Body, indent+1)
 				fmt.Fprintf(sb, "%s    break;\n%s}\n", pad, pad)
 			}
 			fmt.Fprintf(sb, "%s}\n", pad)
+		case *ast.AgainStmt:
+			rep := g.curRepeat
+			if rep == nil {
+				continue
+			}
+			for i, a := range s.Args {
+				fmt.Fprintf(sb, "%s_next_%s_%d = %s;\n", pad, rep.Label, i, g.emitExpr(a))
+			}
+			for i, st := range rep.States {
+				fmt.Fprintf(sb, "%s%s = _next_%s_%d;\n", pad, st.Name, rep.Label, i)
+			}
+			fmt.Fprintf(sb, "%sgoto repeat_%s_top;\n", pad, rep.Label)
+		case *ast.FinishStmt:
+			rep := g.curRepeat
+			if rep == nil {
+				continue
+			}
+			if _, isRes := rep.ReturnType.(*ast.ResultType); isRes {
+				fmt.Fprintf(sb, "%s_res_%s = (%s){ .is_ok = true, .ok = %s };\n", pad, rep.Label, g.mapType(rep.ReturnType, ast.LoanNone), g.emitExpr(s.Value))
+			} else {
+				fmt.Fprintf(sb, "%s_res_%s = %s;\n", pad, rep.Label, g.emitExpr(s.Value))
+			}
+			fmt.Fprintf(sb, "%sgoto repeat_%s_end;\n", pad, rep.Label)
+		case *ast.FailStmt:
+			val := g.emitExpr(s.Value)
+			if g.curRepeat != nil {
+				if _, isRes := g.curRepeat.ReturnType.(*ast.ResultType); isRes {
+					fmt.Fprintf(sb, "%s_res_%s = (%s){ .is_ok = false, .err = %s };\n", pad, g.curRepeat.Label, g.mapType(g.curRepeat.ReturnType, ast.LoanNone), val)
+					fmt.Fprintf(sb, "%sgoto repeat_%s_end;\n", pad, g.curRepeat.Label)
+					continue
+				}
+			}
+			if g.curFn != nil {
+				if _, isRes := g.curFn.ReturnType.(*ast.ResultType); isRes {
+					fmt.Fprintf(sb, "%sreturn (%s){ .is_ok = false, .err = %s };\n", pad, g.mapType(g.curFn.ReturnType, ast.LoanNone), val)
+					continue
+				}
+			}
+			fmt.Fprintf(sb, "%sfprintf(stderr, \"FAIL\\n\"); exit(1);\n", pad)
+		case *ast.DoneStmt:
+			if s.Value == nil {
+				fmt.Fprintf(sb, "%sreturn;\n", pad)
+				continue
+			}
+			val := g.emitExpr(s.Value)
+			if g.curFn != nil {
+				if rt, isRes := g.curFn.ReturnType.(*ast.ResultType); isRes {
+					okC := g.mapType(rt.Ok, ast.LoanNone)
+					fmt.Fprintf(sb, "%s{\n%s    const %s result = %s;\n", pad, pad, okC, val)
+					g.emitEnsures(sb, indent+1)
+					fmt.Fprintf(sb, "%s    return (%s){ .is_ok = true, .ok = result };\n%s}\n", pad, g.mapType(g.curFn.ReturnType, ast.LoanNone), pad)
+					continue
+				}
+				if !g.opts.Release && g.curContractFn != nil && len(g.curContractFn.Ensures) > 0 {
+					retC := g.mapType(g.curFn.ReturnType, ast.LoanNone)
+					fmt.Fprintf(sb, "%s{\n%s    const %s result = %s;\n", pad, pad, retC, val)
+					g.emitEnsures(sb, indent+1)
+					fmt.Fprintf(sb, "%s    return result;\n%s}\n", pad, pad)
+					continue
+				}
+			}
+			fmt.Fprintf(sb, "%sreturn %s;\n", pad, val)
 		}
 	}
 }
 
-func (g *gen) resolveEnumName(name string) string {
-	if strings.Contains(name, "::") {
-		parts := strings.SplitN(name, "::", 2)
-		if p, ok := g.ctx.importPrefixes[parts[0]]; ok {
-			return p + "_" + parts[1]
-		}
-		return parts[0] + "_" + parts[1]
+func (g *cGen) emitEnsures(sb *strings.Builder, indent int) {
+	if g.opts.Release || g.curContractFn == nil {
+		return
 	}
-	return g.ctx.typeName(name)
+	pad := strings.Repeat("    ", indent)
+	for _, ens := range g.curContractFn.Ensures {
+		msg := ens.Message
+		if msg == "" {
+			msg = "postcondition failed"
+		}
+		fmt.Fprintf(sb, "%sif (!(%s)) { fprintf(stderr, \"CONTRACT ENSURE FAIL (%s::%s): %s\\n\"); exit(1); }\n", pad, g.emitExpr(ens.Cond), g.curUnit, g.curFn.Name, cEscape(msg))
+	}
 }
 
-func (g *gen) resolvePathKey(parts []string) string {
-	if len(parts) >= 2 {
-		if p, ok := g.ctx.importPrefixes[parts[0]]; ok {
-			return p + "_" + strings.Join(parts[1:], "_")
+func (g *cGen) emitRepeatBinding(sb *strings.Builder, targetVar string, declaredType ast.TypeExpr, rep *ast.RepeatExpr, unwrapTry bool, indent int) {
+	pad := strings.Repeat("    ", indent)
+	resC := g.mapType(rep.ReturnType, ast.LoanNone)
+	fmt.Fprintf(sb, "%s/* repeat %s: %s */\n", pad, rep.Label, sanitizeComment(rep.Summary))
+	fmt.Fprintf(sb, "%s%s _res_%s = {0};\n", pad, resC, rep.Label)
+	fmt.Fprintf(sb, "%s{\n", pad)
+	for i, st := range rep.States {
+		g.varTypes[st.Name] = st.Type
+		stC := g.mapType(st.Type, ast.LoanNone)
+		fmt.Fprintf(sb, "%s    %s %s = %s;\n", pad, stC, st.Name, g.emitExpr(st.Init))
+		fmt.Fprintf(sb, "%s    %s _next_%s_%d = {0};\n", pad, stC, rep.Label, i)
+	}
+	fmt.Fprintf(sb, "%srepeat_%s_top: ;\n", pad, rep.Label)
+	prev := g.curRepeat
+	g.curRepeat = rep
+	g.emitBlock(sb, rep.Body, indent+1)
+	g.curRepeat = prev
+	fmt.Fprintf(sb, "%srepeat_%s_end: ;\n", pad, rep.Label)
+	fmt.Fprintf(sb, "%s}\n", pad)
+
+	if unwrapTry {
+		if rt, ok := rep.ReturnType.(*ast.ResultType); ok && g.curFn != nil {
+			fnRetC := g.mapType(g.curFn.ReturnType, ast.LoanNone)
+			fmt.Fprintf(sb, "%sif (!_res_%s.is_ok) { return (%s){ .is_ok = false, .err = _res_%s.err }; }\n", pad, rep.Label, fnRetC, rep.Label)
+			okT := rt.Ok
+			if declaredType != nil {
+				okT = declaredType
+			}
+			g.varTypes[targetVar] = okT
+			fmt.Fprintf(sb, "%sconst %s %s = _res_%s.ok;\n", pad, g.mapType(okT, ast.LoanNone), targetVar, rep.Label)
+			return
 		}
 	}
-	return strings.Join(parts, "_")
-}
-
-var cMathBuiltins = map[string]string{
-	"sin": "sinf", "cos": "cosf", "tan": "tanf",
-	"asin": "asinf", "acos": "acosf", "atan": "atanf", "atan2": "atan2f",
-	"sqrt": "sqrtf", "abs": "fabsf", "floor": "floorf", "ceil": "ceilf",
-	"pow": "powf",
-}
-
-// typeOfExpr resolves the C type of simple expressions for typed lowering.
-func (g *gen) typeOfExpr(expr ast.Expr) string {
-	switch e := expr.(type) {
-	case *ast.IdentExpr:
-		return g.varTypes[e.Name]
-	case *ast.FieldExpr:
-		ot := g.typeOfExpr(e.Object)
-		if sd, ok := g.structs[ot]; ok {
-			smc := g.structCtx[ot]
-			if smc == nil {
-				smc = g.ctx
-			}
-			for _, f := range sd.Fields {
-				if f.Name == e.Field {
-					return smc.mapType(f.Type, ast.LoanNone)
-				}
-			}
-		}
-	case *ast.CallExpr:
-		if id, ok := e.Callee.(*ast.IdentExpr); ok {
-			if _, isMath := cMathBuiltins[id.Name]; isMath {
-				return "float"
-			}
-		}
-		if fe, ok := e.Callee.(*ast.FieldExpr); ok {
-			ot := g.typeOfExpr(fe.Object)
-			if rt, ok := g.fnRet[ot+"."+fe.Field]; ok {
-				return rt
-			}
-		}
-		if pe, ok := e.Callee.(*ast.PathExpr); ok {
-			if len(pe.Parts) == 2 {
-				cEnum := g.ctx.typeName(pe.Parts[0])
-				if _, isEnum := g.enums[cEnum]; isEnum {
-					return cEnum
-				}
-			}
-			if len(pe.Parts) == 3 {
-				if p, ok := g.ctx.importPrefixes[pe.Parts[0]]; ok {
-					cEnum := p + "_" + pe.Parts[1]
-					if _, isEnum := g.enums[cEnum]; isEnum {
-						return cEnum
-					}
-				}
-			}
-			key := g.resolvePathKey(pe.Parts)
-			if rt, ok := g.fnRet[key]; ok {
-				return rt
-			}
-		}
-		if id, ok := e.Callee.(*ast.IdentExpr); ok {
-			if !g.localVars[id.Name] {
-				if rt, ok := g.fnRet[g.ctx.prefixSym(id.Name)]; ok {
-					return rt
-				}
-			}
-			if rt, ok := g.fnRet[id.Name]; ok {
-				return rt
-			}
-		}
-	case *ast.LoanExpr:
-		return g.typeOfExpr(e.Expr)
+	finalT := rep.ReturnType
+	if declaredType != nil {
+		finalT = declaredType
 	}
-	return ""
+	g.varTypes[targetVar] = finalT
+	fmt.Fprintf(sb, "%sconst %s %s = _res_%s;\n", pad, g.mapType(finalT, ast.LoanNone), targetVar, rep.Label)
 }
 
-func (g *gen) emitExpr(expr ast.Expr) string {
+func (g *cGen) emitExprAs(expr ast.Expr, expected ast.TypeExpr) string {
+	if sl, ok := expr.(*ast.SliceLit); ok {
+		if st, ok := expected.(*ast.SliceType); ok {
+			elemC := g.mapType(st.Elem, ast.LoanNone)
+			sliceC := g.mapType(st, ast.LoanNone)
+			var elems []string
+			for _, el := range sl.Elems {
+				elems = append(elems, g.emitExpr(el))
+			}
+			return fmt.Sprintf("(%s){ .ptr = (%s[]){ %s }, .len = %d }", sliceC, elemC, strings.Join(elems, ", "), len(elems))
+		}
+	}
+	if _, isNone := expr.(*ast.NoneLit); isNone && expected != nil {
+		return fmt.Sprintf("(%s){ .has_val = false }", g.mapType(expected, ast.LoanNone))
+	}
+	return g.emitExpr(expr)
+}
+
+func (g *cGen) emitExpr(expr ast.Expr) string {
+	if expr == nil {
+		return "0"
+	}
 	switch e := expr.(type) {
 	case *ast.IntLit:
 		return e.Raw
@@ -800,18 +745,20 @@ func (g *gen) emitExpr(expr ast.Expr) string {
 		}
 		return "false"
 	case *ast.IdentExpr:
-		if !g.localVars[e.Name] && (g.ctx.localFuncs[e.Name] || g.ctx.localConsts[e.Name]) {
-			return g.ctx.prefixSym(e.Name)
-		}
 		return e.Name
 	case *ast.MoveExpr:
 		return g.emitExpr(e.Expr)
 	case *ast.LoanExpr:
 		inner := g.emitExpr(e.Expr)
+		if isSliceOrString(g.inferType(e.Expr)) {
+			return inner
+		}
 		if g.ptrVars[inner] {
-			return inner // re-borrowing an already-pointer loan param
+			return inner
 		}
 		return "&" + inner
+	case *ast.CastExpr:
+		return fmt.Sprintf("((%s)(%s))", g.mapType(e.Type, ast.LoanNone), g.emitExpr(e.Expr))
 	case *ast.UnaryExpr:
 		return fmt.Sprintf("(%s%s)", e.Op, g.emitExpr(e.Expr))
 	case *ast.BinaryExpr:
@@ -826,119 +773,89 @@ func (g *gen) emitExpr(expr ast.Expr) string {
 		return fmt.Sprintf("%s.ptr[%s]", g.emitExpr(e.Object), g.emitExpr(e.Index))
 	case *ast.PathExpr:
 		if len(e.Parts) == 2 {
-			// Local Enum::Variant -> (Enum){ .tag = Enum_Variant }
-			cEnum := g.ctx.typeName(e.Parts[0])
-			if ed, ok := g.enums[cEnum]; ok {
-				for _, v := range ed.Variants {
-					if v.Name == e.Parts[1] && len(v.Fields) == 0 {
-						return fmt.Sprintf("(%s){ .tag = %s_%s }", cEnum, cEnum, e.Parts[1])
-					}
-				}
-			}
-			// Imported module const/symbol: alias::SYM -> prefix_SYM
-			if p, ok := g.ctx.importPrefixes[e.Parts[0]]; ok {
-				return p + "_" + e.Parts[1]
+			if _, isEnum := g.cp.Enums[e.Parts[0]]; isEnum {
+				return fmt.Sprintf("(%s){ .tag = %s_%s }", e.Parts[0], e.Parts[0], e.Parts[1])
 			}
 		}
-		if len(e.Parts) == 3 {
-			// Imported Enum::Variant: alias::Enum::Variant
-			if p, ok := g.ctx.importPrefixes[e.Parts[0]]; ok {
-				cEnum := p + "_" + e.Parts[1]
-				if ed, ok := g.enums[cEnum]; ok {
-					for _, v := range ed.Variants {
-						if v.Name == e.Parts[2] && len(v.Fields) == 0 {
-							return fmt.Sprintf("(%s){ .tag = %s_%s }", cEnum, cEnum, e.Parts[2])
-						}
-					}
-				}
-			}
-		}
-		return g.resolvePathKey(e.Parts)
+		return strings.Join(e.Parts, "_")
 	case *ast.StructLit:
 		var fields []string
 		for _, f := range e.Fields {
 			fields = append(fields, fmt.Sprintf(".%s = %s", f.Name, g.emitExpr(f.Value)))
 		}
-		return fmt.Sprintf("(%s){ %s }", g.ctx.typeName(e.Name), strings.Join(fields, ", "))
-	case *ast.CallExpr:
-		// Compile-time dev/prod switch
-		if id, ok := e.Callee.(*ast.IdentExpr); ok && id.Name == "is_dev" && len(e.Args) == 0 {
-			return "UBE_DEV"
-		}
-		// Typed println routing
-		if id, ok := e.Callee.(*ast.IdentExpr); ok && id.Name == "println" && len(e.Args) == 1 {
-			ct := g.inferCType(nil, e.Args[0])
-			switch ct {
-			case "ube_str":
-				return fmt.Sprintf("ube_println(%s)", g.emitExpr(e.Args[0]))
-			case "float":
-				return fmt.Sprintf("ube_println_f32(%s)", g.emitExpr(e.Args[0]))
-			case "double":
-				return fmt.Sprintf("ube_println_f64(%s)", g.emitExpr(e.Args[0]))
-			case "bool":
-				return fmt.Sprintf("ube_println_bool(%s)", g.emitExpr(e.Args[0]))
-			case "int64_t":
-				return fmt.Sprintf("ube_println_i64(%s)", g.emitExpr(e.Args[0]))
-			case "uint64_t":
-				return fmt.Sprintf("ube_println_u64(%s)", g.emitExpr(e.Args[0]))
-			case "uint32_t", "uint16_t", "uint8_t", "size_t":
-				return fmt.Sprintf("ube_println_u32((uint32_t)(%s))", g.emitExpr(e.Args[0]))
-			default:
-				return fmt.Sprintf("ube_println_i32((int32_t)(%s))", g.emitExpr(e.Args[0]))
+		return fmt.Sprintf("(%s){ %s }", e.Name, strings.Join(fields, ", "))
+	case *ast.SliceLit:
+		var elems []string
+		elemC := "int32_t"
+		for i, el := range e.Elems {
+			if i == 0 {
+				elemC = g.mapType(g.inferType(el), ast.LoanNone)
 			}
+			elems = append(elems, g.emitExpr(el))
 		}
-		// Math builtins: Ube f32 math lowers to C float intrinsics.
+		sliceC := g.mapType(&ast.SliceType{Elem: &ast.NamedType{Name: elemC}}, ast.LoanNone)
+		if name, ok := g.slices[elemC]; ok {
+			sliceC = name
+		}
+		return fmt.Sprintf("(%s){ .ptr = (%s[]){ %s }, .len = %d }", sliceC, elemC, strings.Join(elems, ", "), len(elems))
+	case *ast.OrElseExpr:
+		et := g.inferType(e.Expr)
+		ev := g.emitExpr(e.Expr)
+		fb := g.emitExpr(e.Fallback)
+		if _, isRes := et.(*ast.ResultType); isRes {
+			return fmt.Sprintf("((%s).is_ok ? (%s).ok : (%s))", ev, ev, fb)
+		}
+		return fmt.Sprintf("((%s).has_val ? (%s).val : (%s))", ev, ev, fb)
+	case *ast.CallExpr:
+		if e.IsContractCall {
+			var args []string
+			for _, a := range e.Args {
+				args = append(args, g.emitExpr(a))
+			}
+			if u, ok := g.cp.Project.Units[g.curUnit]; ok && u.Implements == e.Contract {
+				return fmt.Sprintf("%s_%s(%s)", g.curUnit, e.Method, strings.Join(args, ", "))
+			}
+			return fmt.Sprintf("_dep_%s_%s->%s(%s)", g.curUnit, e.Contract, e.Method, strings.Join(args, ", "))
+		}
 		if id, ok := e.Callee.(*ast.IdentExpr); ok {
-			if cname, isMath := cMathBuiltins[id.Name]; isMath {
+			if id.Name == "len" && len(e.Args) == 1 {
+				return fmt.Sprintf("(%s).len", g.emitExpr(e.Args[0]))
+			}
+			if id.Name == "println" && len(e.Args) == 1 {
+				ct := g.mapType(g.inferType(e.Args[0]), ast.LoanNone)
+				arg := g.emitExpr(e.Args[0])
+				switch ct {
+				case "ube_str":
+					return fmt.Sprintf("ube_println(%s)", arg)
+				case "int64_t":
+					return fmt.Sprintf("ube_println_i64(%s)", arg)
+				case "uint64_t", "size_t":
+					return fmt.Sprintf("ube_println_u64((uint64_t)(%s))", arg)
+				case "float":
+					return fmt.Sprintf("ube_println_f32(%s)", arg)
+				case "double":
+					return fmt.Sprintf("ube_println_f64(%s)", arg)
+				case "bool":
+					return fmt.Sprintf("ube_println_bool(%s)", arg)
+				default:
+					return fmt.Sprintf("ube_println_i32((int32_t)(%s))", arg)
+				}
+			}
+			if _, isUnitFn := g.cp.UnitFns[g.curUnit+"."+id.Name]; isUnitFn {
 				var args []string
 				for _, a := range e.Args {
 					args = append(args, g.emitExpr(a))
 				}
-				return fmt.Sprintf("%s(%s)", cname, strings.Join(args, ", "))
+				return fmt.Sprintf("%s_%s(%s)", g.curUnit, id.Name, strings.Join(args, ", "))
 			}
 		}
-		// Method call lowering: obj.method(args...) -> Type_method(&obj, args...)
-		if fe, ok := e.Callee.(*ast.FieldExpr); ok {
-			objName := g.emitExpr(fe.Object)
-			objType := g.typeOfExpr(fe.Object)
-			if objType == "" {
-				objType = g.varTypes[objName]
-			}
-			if m, isMethod := g.methods[objType+"."+fe.Field]; isMethod {
-				recvArg := objName
-				if m.Receiver != nil && m.Receiver.Loan != ast.LoanNone && !g.ptrVars[objName] {
-					recvArg = "&" + objName
+		if pe, ok := e.Callee.(*ast.PathExpr); ok && len(pe.Parts) == 2 {
+			if _, isEnum := g.cp.Enums[pe.Parts[0]]; isEnum {
+				var inits []string
+				for i, a := range e.Args {
+					inits = append(inits, fmt.Sprintf("._%d = %s", i, g.emitExpr(a)))
 				}
-				args := []string{recvArg}
-				for _, a := range e.Args {
-					args = append(args, g.emitExpr(a))
-				}
-				return fmt.Sprintf("%s_%s(%s)", objType, fe.Field, strings.Join(args, ", "))
-			}
-		}
-		// Enum variant constructor: Enum::Variant(args...) or alias::Enum::Variant(args...)
-		if pe, ok := e.Callee.(*ast.PathExpr); ok {
-			if len(pe.Parts) == 2 {
-				cEnum := g.ctx.typeName(pe.Parts[0])
-				if _, isEnum := g.enums[cEnum]; isEnum {
-					var inits []string
-					for i, a := range e.Args {
-						inits = append(inits, fmt.Sprintf("._%d = %s", i, g.emitExpr(a)))
-					}
-					return fmt.Sprintf("(%s){ .tag = %s_%s, .data.%s = { %s } }", cEnum, cEnum, pe.Parts[1], pe.Parts[1], strings.Join(inits, ", "))
-				}
-			}
-			if len(pe.Parts) == 3 {
-				if p, ok := g.ctx.importPrefixes[pe.Parts[0]]; ok {
-					cEnum := p + "_" + pe.Parts[1]
-					if _, isEnum := g.enums[cEnum]; isEnum {
-						var inits []string
-						for i, a := range e.Args {
-							inits = append(inits, fmt.Sprintf("._%d = %s", i, g.emitExpr(a)))
-						}
-						return fmt.Sprintf("(%s){ .tag = %s_%s, .data.%s = { %s } }", cEnum, cEnum, pe.Parts[2], pe.Parts[2], strings.Join(inits, ", "))
-					}
-				}
+				return fmt.Sprintf("(%s){ .tag = %s_%s, .data.%s = { %s } }", pe.Parts[0], pe.Parts[0], pe.Parts[1], pe.Parts[1], strings.Join(inits, ", "))
 			}
 		}
 		var args []string
@@ -951,101 +868,135 @@ func (g *gen) emitExpr(expr ast.Expr) string {
 	}
 }
 
-func (g *gen) inferCType(t ast.TypeExpr, val ast.Expr) string {
-	if t != nil {
-		return g.ctx.mapType(t, ast.LoanNone)
-	}
-	if val == nil {
-		return "int32_t"
-	}
-	switch v := val.(type) {
+func (g *cGen) inferType(expr ast.Expr) ast.TypeExpr {
+	switch e := expr.(type) {
 	case *ast.IntLit:
-		return "int32_t"
+		return &ast.NamedType{Name: "i32"}
 	case *ast.FloatLit:
-		return "float"
+		return &ast.NamedType{Name: "f32"}
 	case *ast.StringLit:
-		return "ube_str"
+		return &ast.NamedType{Name: "string"}
 	case *ast.BoolLit:
-		return "bool"
-	case *ast.StructLit:
-		return g.ctx.typeName(v.Name)
+		return &ast.NamedType{Name: "bool"}
 	case *ast.IdentExpr:
-		if ct, ok := g.varTypes[v.Name]; ok && ct != "" {
-			return ct
-		}
+		return g.varTypes[e.Name]
 	case *ast.LoanExpr:
-		return g.inferCType(nil, v.Expr)
+		return g.inferType(e.Expr)
+	case *ast.CastExpr:
+		return e.Type
+	case *ast.StructLit:
+		return &ast.NamedType{Name: e.Name}
+	case *ast.SliceLit:
+		if len(e.Elems) > 0 {
+			return &ast.SliceType{Elem: g.inferType(e.Elems[0])}
+		}
+		return &ast.SliceType{Elem: &ast.NamedType{Name: "i32"}}
+	case *ast.IndexExpr:
+		if st, ok := g.inferType(e.Object).(*ast.SliceType); ok {
+			return st.Elem
+		}
 	case *ast.FieldExpr:
-		if ct := g.typeOfExpr(v); ct != "" {
-			return ct
-		}
-	case *ast.PathExpr:
-		if len(v.Parts) == 2 {
-			cEnum := g.ctx.typeName(v.Parts[0])
-			if _, ok := g.enums[cEnum]; ok {
-				return cEnum
-			}
-		}
-		if len(v.Parts) == 3 {
-			if p, ok := g.ctx.importPrefixes[v.Parts[0]]; ok {
-				cEnum := p + "_" + v.Parts[1]
-				if _, ok := g.enums[cEnum]; ok {
-					return cEnum
+		if nt, ok := g.inferType(e.Object).(*ast.NamedType); ok {
+			if sd, ok := g.cp.Structs[nt.Name]; ok {
+				for _, f := range sd.Fields {
+					if f.Name == e.Field {
+						return f.Type
+					}
 				}
 			}
 		}
 	case *ast.CallExpr:
-		if ct := g.typeOfExpr(v); ct != "" && ct != "void" {
-			return ct
+		if e.IsContractCall {
+			if cf, ok := g.cp.ContractFns[e.Contract+"."+e.Method]; ok {
+				return cf.ReturnType
+			}
 		}
+		if id, ok := e.Callee.(*ast.IdentExpr); ok {
+			if id.Name == "len" {
+				return &ast.NamedType{Name: "usize"}
+			}
+			if fn, ok := g.cp.UnitFns[g.curUnit+"."+id.Name]; ok {
+				return fn.ReturnType
+			}
+		}
+	case *ast.TryExpr:
+		if rt, ok := g.inferType(e.Expr).(*ast.ResultType); ok {
+			return rt.Ok
+		}
+	case *ast.OrElseExpr:
+		if rt, ok := g.inferType(e.Expr).(*ast.ResultType); ok {
+			return rt.Ok
+		}
+		if ot, ok := g.inferType(e.Expr).(*ast.OptionalType); ok {
+			return ot.Inner
+		}
+	case *ast.RepeatExpr:
+		return e.ReturnType
 	case *ast.BinaryExpr:
-		switch v.Op {
+		switch e.Op {
 		case "==", "!=", "<", "<=", ">", ">=", "&&", "||":
-			return "bool"
+			return &ast.NamedType{Name: "bool"}
 		}
-		return cPromote(g.inferCType(nil, v.Left), g.inferCType(nil, v.Right))
-	case *ast.UnaryExpr:
-		if v.Op == "!" {
-			return "bool"
-		}
-		return g.inferCType(nil, v.Expr)
+		return g.inferType(e.Left)
 	}
-	return "int32_t"
+	return &ast.NamedType{Name: "i32"}
 }
 
-// cPromote applies C usual arithmetic conversions to the common cases that
-// appear in Ube expressions so `let` bindings preserve f32/f64/i64 widths.
-func cPromote(a, b string) string {
-	rank := map[string]int{
-		"bool": 0, "int8_t": 1, "uint8_t": 1, "int16_t": 2, "uint16_t": 2,
-		"int32_t": 3, "uint32_t": 3, "int64_t": 4, "uint64_t": 5,
-		"float": 6, "double": 7,
+func (g *cGen) nextTmp() string {
+	g.tmpCounter++
+	return fmt.Sprintf("_tmp_%d", g.tmpCounter)
+}
+
+func isSliceOrString(t ast.TypeExpr) bool {
+	if t == nil {
+		return false
 	}
-	ra, oka := rank[a]
-	rb, okb := rank[b]
-	if !oka {
-		return b
+	if _, ok := t.(*ast.SliceType); ok {
+		return true
 	}
-	if !okb {
-		return a
+	if nt, ok := t.(*ast.NamedType); ok && nt.Name == "string" {
+		return true
 	}
-	if a == b {
-		return a
+	return false
+}
+
+func sanitizeComment(s string) string {
+	return strings.ReplaceAll(s, "*/", "* /")
+}
+
+func cEscape(s string) string {
+	return strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "\n", "\\n").Replace(s)
+}
+
+func sortedStructKeys(m map[string]*ast.StructDecl) []string {
+	k := make([]string, 0, len(m))
+	for n := range m {
+		k = append(k, n)
 	}
-	if ra >= 6 || rb >= 6 {
-		if ra > rb {
-			return a
-		}
-		return b
+	sort.Strings(k)
+	return k
+}
+func sortedEnumKeys(m map[string]*ast.EnumDecl) []string {
+	k := make([]string, 0, len(m))
+	for n := range m {
+		k = append(k, n)
 	}
-	if a == "uint64_t" || b == "uint64_t" {
-		return "uint64_t"
+	sort.Strings(k)
+	return k
+}
+func sortedContractKeys(m map[string]*ast.ContractDecl) []string {
+	k := make([]string, 0, len(m))
+	for n := range m {
+		k = append(k, n)
 	}
-	if a == "int64_t" || b == "int64_t" {
-		return "int64_t"
+	sort.Strings(k)
+	return k
+}
+func sortedUnitKeys(m map[string]*ast.UnitDecl) []string {
+	k := make([]string, 0, len(m))
+	for n := range m {
+		k = append(k, n)
 	}
-	if a == "uint32_t" || b == "uint32_t" {
-		return "uint32_t"
-	}
-	return "int32_t"
+	sort.Strings(k)
+	return k
 }

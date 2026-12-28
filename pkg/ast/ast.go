@@ -2,178 +2,19 @@ package ast
 
 import "fmt"
 
-// Span represents a source location for diagnostics and C #line directives.
+// Span represents a source location for diagnostics, maps, and C #line directives.
 type Span struct {
-	File   string
-	Line   int
-	Column int
+	File    string
+	Line    int
+	Column  int
+	EndLine int
 }
 
 func (s Span) String() string {
 	return fmt.Sprintf("%s:%d:%d", s.File, s.Line, s.Column)
 }
 
-// Program is the root AST node for a single package or compilation unit.
-type Program struct {
-	Package string
-	Imports []*ImportDecl
-	Decls   []Decl
-	Span    Span
-}
-
-type ImportDecl struct {
-	Path    string
-	Alias   string
-	Prefix  string   // canonical C/Rust module symbol prefix (set by loader)
-	Program *Program // resolved module AST (set by loader, nil if unloaded)
-	Span    Span
-}
-
-// EffectiveAlias returns the explicit import alias, or a default alias derived from Path.
-func (d *ImportDecl) EffectiveAlias() string {
-	if d.Alias != "" {
-		return d.Alias
-	}
-	return DefaultImportAlias(d.Path)
-}
-
-// DefaultImportAlias derives a sanitized identifier from an import path.
-func DefaultImportAlias(path string) string {
-	p := path
-	for i := len(p) - 1; i >= 0; i-- {
-		if p[i] == '/' || p[i] == '\\' {
-			p = p[i+1:]
-			break
-		}
-	}
-	if len(p) > 4 && p[len(p)-4:] == ".ube" {
-		p = p[:len(p)-4]
-	}
-	return SanitizeIdent(p)
-}
-
-// SanitizeIdent converts a string into a C/Rust-safe identifier segment.
-func SanitizeIdent(s string) string {
-	if s == "" {
-		return "mod"
-	}
-	out := make([]byte, 0, len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if isAlpha || isDigit {
-			out = append(out, c)
-		} else {
-			out = append(out, '_')
-		}
-	}
-	if len(out) == 0 {
-		return "mod"
-	}
-	if out[0] >= '0' && out[0] <= '9' {
-		out = append([]byte{'_'}, out...)
-	}
-	return string(out)
-}
-
-// Decl is implemented by all top-level declarations.
-type Decl interface {
-	declNode()
-	GetSpan() Span
-	GetName() string
-}
-
-// TypeExpr is implemented by all syntactic type annotations.
-type TypeExpr interface {
-	typeExprNode()
-	GetSpan() Span
-}
-
-// Stmt is implemented by all statements.
-type Stmt interface {
-	stmtNode()
-	GetSpan() Span
-}
-
-// Expr is implemented by all expressions.
-type Expr interface {
-	exprNode()
-	GetSpan() Span
-}
-
-// ---- Declarations ----
-
-type StructDecl struct {
-	Export     bool
-	ExternC    bool
-	Name       string
-	TypeParams []string
-	Fields     []FieldDecl
-	Forwards   []ForwardDecl
-	Span       Span
-}
-
-func (*StructDecl) declNode()       {}
-func (d *StructDecl) GetSpan() Span { return d.Span }
-func (d *StructDecl) GetName() string {
-	return d.Name
-}
-
-type FieldDecl struct {
-	Name string
-	Type TypeExpr
-	Span Span
-}
-
-// ForwardDecl implements: forward transform { translate, distance_to }
-// Replaces Go-style anonymous struct embedding with explicit method forwarding.
-type ForwardDecl struct {
-	Field   string
-	Methods []string
-	Span    Span
-}
-
-type EnumDecl struct {
-	Export     bool
-	Name       string
-	TypeParams []string
-	Variants   []EnumVariant
-	Span       Span
-}
-
-func (*EnumDecl) declNode()       {}
-func (d *EnumDecl) GetSpan() Span { return d.Span }
-func (d *EnumDecl) GetName() string {
-	return d.Name
-}
-
-type EnumVariant struct {
-	Name   string
-	Fields []TypeExpr // positional payload types (empty for unit variants)
-	Span   Span
-}
-
-type TraitDecl struct {
-	Export  bool
-	Name    string
-	Methods []*FnDecl
-	Span    Span
-}
-
-func (*TraitDecl) declNode()       {}
-func (d *TraitDecl) GetSpan() Span { return d.Span }
-func (d *TraitDecl) GetName() string {
-	return d.Name
-}
-
-type Receiver struct {
-	Name     string
-	TypeName string
-	Loan     LoanKind // LoanNone (by value), LoanView, LoanMut
-	Span     Span
-}
-
+// LoanKind identifies keyword borrow modes (never raw '&').
 type LoanKind int
 
 const (
@@ -193,6 +34,164 @@ func (l LoanKind) String() string {
 	}
 }
 
+// Project represents a loaded Ube 0.0.1-alpha project anchored by a world file.
+type Project struct {
+	RootDir          string
+	WorldFile        string
+	World            *WorldDecl
+	Contracts        map[string]*ContractDecl
+	Units            map[string]*UnitDecl
+	Programs         []*Program
+	ContractPrograms map[string]*Program
+	UnitPrograms     map[string]*Program
+}
+
+// Program is the AST of a single .ube file.
+// By design, every file declares exactly one world, one contract, or one unit.
+type Program struct {
+	File     string
+	World    *WorldDecl
+	Contract *ContractDecl
+	Unit     *UnitDecl
+	Structs  []*StructDecl
+	Enums    []*EnumDecl
+	Fns      []*FnDecl
+	Verifies []*VerifyDecl
+	Span     Span
+}
+
+// ---- Interfaces ----
+
+type Decl interface {
+	declNode()
+	GetSpan() Span
+}
+
+type TypeExpr interface {
+	typeExprNode()
+	GetSpan() Span
+}
+
+type Stmt interface {
+	stmtNode()
+	GetSpan() Span
+}
+
+type Expr interface {
+	exprNode()
+	GetSpan() Span
+}
+
+// ---- Top-Level Architectural Declarations ----
+
+// WorldDecl wires sealed units together solely through their contract walls.
+type WorldDecl struct {
+	Name          string
+	Summary       string
+	Tags          []string
+	Bindings      []WorldBinding
+	EntryContract string
+	EntryFn       string
+	Span          Span
+}
+
+func (*WorldDecl) declNode()       {}
+func (d *WorldDecl) GetSpan() Span { return d.Span }
+
+type WorldBinding struct {
+	UnitName     string
+	ContractName string
+	Needs        []NeedBinding
+	Span         Span
+}
+
+type NeedBinding struct {
+	Contract   string
+	TargetUnit string
+	Span       Span
+}
+
+// ContractDecl defines a formal, sealed boundary between units.
+type ContractDecl struct {
+	Name    string
+	Summary string
+	Tags    []string
+	Structs []*StructDecl
+	Enums   []*EnumDecl
+	Fns     []*ContractFnDecl
+	Span    Span
+}
+
+func (*ContractDecl) declNode()       {}
+func (d *ContractDecl) GetSpan() Span { return d.Span }
+
+type ContractFnDecl struct {
+	Name       string
+	Intent     string
+	Tags       []string
+	Params     []Param
+	ReturnType TypeExpr
+	Requires   []Clause
+	Ensures    []Clause
+	Uses       []string
+	Span       Span
+}
+
+type Clause struct {
+	Cond    Expr
+	Message string
+	Span    Span
+}
+
+// UnitDecl identifies the single self-contained logic unit in a file.
+type UnitDecl struct {
+	Name       string
+	Summary    string
+	Tags       []string
+	Implements string
+	Requires   []string
+	Span       Span
+}
+
+func (*UnitDecl) declNode()       {}
+func (d *UnitDecl) GetSpan() Span { return d.Span }
+
+// ---- Data Declarations ----
+
+type StructDecl struct {
+	Name    string
+	Summary string
+	Tags    []string
+	Fields  []FieldDecl
+	Span    Span
+}
+
+func (*StructDecl) declNode()       {}
+func (d *StructDecl) GetSpan() Span { return d.Span }
+
+type FieldDecl struct {
+	Name string
+	Type TypeExpr
+	Span Span
+}
+
+type EnumDecl struct {
+	Name     string
+	Summary  string
+	Tags     []string
+	Variants []EnumVariant
+	Span     Span
+}
+
+func (*EnumDecl) declNode()       {}
+func (d *EnumDecl) GetSpan() Span { return d.Span }
+
+type EnumVariant struct {
+	Name   string
+	Fields []TypeExpr
+	Span   Span
+}
+
 type Param struct {
 	Name string
 	Type TypeExpr
@@ -200,45 +199,49 @@ type Param struct {
 	Span Span
 }
 
+// ---- Functions with Statically Typed Execution Flow ----
+
 type FnDecl struct {
-	Export     bool
-	ExternC    bool
 	Name       string
-	TypeParams []string
-	Receiver   *Receiver // non-nil for methods: fn (view s S) foo()
-	ImplTrait  string    // optional trait name
+	Intent     string
+	Tags       []string
+	Uses       []string
 	Params     []Param
-	ReturnType TypeExpr // nil means void / ()
-	Body       *BlockStmt
+	ReturnType TypeExpr
+	EntryStep  string
+	Steps      []*StepDecl
 	Span       Span
 }
 
 func (*FnDecl) declNode()       {}
 func (d *FnDecl) GetSpan() Span { return d.Span }
-func (d *FnDecl) GetName() string {
-	return d.Name
+
+// StepDecl is a typed node in a function's explicit forward execution DAG.
+type StepDecl struct {
+	ID      string
+	Summary string
+	Tags    []string
+	Inputs  []Param
+	Output  TypeExpr // declared exit type summary (optional)
+	Body    *BlockStmt
+	Span    Span
 }
 
-type ConstDecl struct {
-	Export bool
-	Name   string
-	Type   TypeExpr
-	Value  Expr
-	Span   Span
+// VerifyDecl is an embedded unit test exercising the contract wall.
+type VerifyDecl struct {
+	Name string
+	Body *BlockStmt
+	Span Span
 }
 
-func (*ConstDecl) declNode()       {}
-func (d *ConstDecl) GetSpan() Span { return d.Span }
-func (d *ConstDecl) GetName() string {
-	return d.Name
-}
+func (*VerifyDecl) declNode()       {}
+func (d *VerifyDecl) GetSpan() Span { return d.Span }
 
 // ---- Type Expressions ----
 
 type NamedType struct {
-	Namespace string // optional package prefix
+	Namespace string
 	Name      string
-	TypeArgs  []TypeExpr
 	Span      Span
 }
 
@@ -292,7 +295,7 @@ func (s *BlockStmt) GetSpan() Span { return s.Span }
 type LetStmt struct {
 	Mutable bool
 	Name    string
-	Type    TypeExpr // optional
+	Type    TypeExpr
 	Value   Expr
 	Span    Span
 }
@@ -302,29 +305,13 @@ func (s *LetStmt) GetSpan() Span { return s.Span }
 
 type AssignStmt struct {
 	Target Expr
-	Op     string // "=", "+=", "-=", "*=", "/="
+	Op     string
 	Value  Expr
 	Span   Span
 }
 
 func (*AssignStmt) stmtNode()       {}
 func (s *AssignStmt) GetSpan() Span { return s.Span }
-
-type ReturnStmt struct {
-	Value Expr // optional
-	Span  Span
-}
-
-func (*ReturnStmt) stmtNode()       {}
-func (s *ReturnStmt) GetSpan() Span { return s.Span }
-
-type DeferStmt struct {
-	Expr Expr
-	Span Span
-}
-
-func (*DeferStmt) stmtNode()       {}
-func (s *DeferStmt) GetSpan() Span { return s.Span }
 
 type ExprStmt struct {
 	Expr Expr
@@ -344,67 +331,87 @@ type IfStmt struct {
 func (*IfStmt) stmtNode()       {}
 func (s *IfStmt) GetSpan() Span { return s.Span }
 
-type WhileStmt struct {
+type AssertStmt struct {
+	Cond    Expr
+	Message string
+	Span    Span
+}
+
+func (*AssertStmt) stmtNode()       {}
+func (s *AssertStmt) GetSpan() Span { return s.Span }
+
+// ---- Statically Typed Flow Transition Statements ----
+
+type NextStmt struct {
+	Target string
+	Args   []Expr
+	Span   Span
+}
+
+func (*NextStmt) stmtNode()       {}
+func (s *NextStmt) GetSpan() Span { return s.Span }
+
+type BranchStmt struct {
 	Cond Expr
-	Body *BlockStmt
+	Then *BlockStmt
+	Else *BlockStmt
 	Span Span
 }
 
-func (*WhileStmt) stmtNode()       {}
-func (s *WhileStmt) GetSpan() Span { return s.Span }
+func (*BranchStmt) stmtNode()       {}
+func (s *BranchStmt) GetSpan() Span { return s.Span }
 
-type WhileLetStmt struct {
-	Name  string
-	Value Expr
-	Body  *BlockStmt
-	Span  Span
-}
-
-func (*WhileLetStmt) stmtNode()       {}
-func (s *WhileLetStmt) GetSpan() Span { return s.Span }
-
-type ForInStmt struct {
-	Name string
-	Iter Expr
-	Body *BlockStmt
-	Span Span
-}
-
-func (*ForInStmt) stmtNode()       {}
-func (s *ForInStmt) GetSpan() Span { return s.Span }
-
-type BreakStmt struct{ Span Span }
-type ContinueStmt struct{ Span Span }
-
-func (*BreakStmt) stmtNode()          {}
-func (s *BreakStmt) GetSpan() Span    { return s.Span }
-func (*ContinueStmt) stmtNode()       {}
-func (s *ContinueStmt) GetSpan() Span { return s.Span }
-
-type MatchStmt struct {
+type RouteStmt struct {
 	Subject Expr
-	Arms    []MatchArm
+	Arms    []RouteArm
 	Span    Span
 }
 
-func (*MatchStmt) stmtNode()       {}
-func (s *MatchStmt) GetSpan() Span { return s.Span }
+func (*RouteStmt) stmtNode()       {}
+func (s *RouteStmt) GetSpan() Span { return s.Span }
 
-type MatchArm struct {
-	Pattern Pattern
-	Body    *BlockStmt
-	Span    Span
-}
-
-type Pattern struct {
+type RouteArm struct {
 	IsWildcard bool
 	IsNone     bool
 	EnumName   string
 	Variant    string
 	Bindings   []string
 	Literal    Expr
+	Body       *BlockStmt
 	Span       Span
 }
+
+type AgainStmt struct {
+	Args []Expr
+	Span Span
+}
+
+func (*AgainStmt) stmtNode()       {}
+func (s *AgainStmt) GetSpan() Span { return s.Span }
+
+type FinishStmt struct {
+	Value Expr
+	Span  Span
+}
+
+func (*FinishStmt) stmtNode()       {}
+func (s *FinishStmt) GetSpan() Span { return s.Span }
+
+type DoneStmt struct {
+	Value Expr
+	Span  Span
+}
+
+func (*DoneStmt) stmtNode()       {}
+func (s *DoneStmt) GetSpan() Span { return s.Span }
+
+type FailStmt struct {
+	Value Expr
+	Span  Span
+}
+
+func (*FailStmt) stmtNode()       {}
+func (s *FailStmt) GetSpan() Span { return s.Span }
 
 // ---- Expressions ----
 
@@ -442,7 +449,9 @@ type BoolLit struct {
 func (*BoolLit) exprNode()       {}
 func (e *BoolLit) GetSpan() Span { return e.Span }
 
-type NoneLit struct{ Span Span }
+type NoneLit struct {
+	Span Span
+}
 
 func (*NoneLit) exprNode()       {}
 func (e *NoneLit) GetSpan() Span { return e.Span }
@@ -463,7 +472,6 @@ type MoveExpr struct {
 func (*MoveExpr) exprNode()       {}
 func (e *MoveExpr) GetSpan() Span { return e.Span }
 
-// LoanExpr represents a call-site/explicit loan: `view x` or `mut x`.
 type LoanExpr struct {
 	Kind LoanKind
 	Expr Expr
@@ -472,6 +480,15 @@ type LoanExpr struct {
 
 func (*LoanExpr) exprNode()       {}
 func (e *LoanExpr) GetSpan() Span { return e.Span }
+
+type CastExpr struct {
+	Expr Expr
+	Type TypeExpr
+	Span Span
+}
+
+func (*CastExpr) exprNode()       {}
+func (e *CastExpr) GetSpan() Span { return e.Span }
 
 type UnaryExpr struct {
 	Op   string
@@ -493,10 +510,12 @@ func (*BinaryExpr) exprNode()       {}
 func (e *BinaryExpr) GetSpan() Span { return e.Span }
 
 type CallExpr struct {
-	Callee   Expr
-	TypeArgs []TypeExpr
-	Args     []Expr
-	Span     Span
+	IsContractCall bool
+	Contract       string
+	Method         string
+	Callee         Expr
+	Args           []Expr
+	Span           Span
 }
 
 func (*CallExpr) exprNode()       {}
@@ -511,7 +530,6 @@ type FieldExpr struct {
 func (*FieldExpr) exprNode()       {}
 func (e *FieldExpr) GetSpan() Span { return e.Span }
 
-// PathExpr represents Enum::Variant or pkg::Symbol.
 type PathExpr struct {
 	Parts []string
 	Span  Span
@@ -530,10 +548,9 @@ func (*IndexExpr) exprNode()       {}
 func (e *IndexExpr) GetSpan() Span { return e.Span }
 
 type StructLit struct {
-	Name     string
-	TypeArgs []TypeExpr
-	Fields   []StructLitField
-	Span     Span
+	Name   string
+	Fields []StructLitField
+	Span   Span
 }
 
 type StructLitField struct {
@@ -570,10 +587,45 @@ type OrElseExpr struct {
 func (*OrElseExpr) exprNode()       {}
 func (e *OrElseExpr) GetSpan() Span { return e.Span }
 
-type ErrorExpr struct {
-	Value Expr
-	Span  Span
+// RepeatExpr is an explicit, state-typed loop node inside a step.
+type RepeatExpr struct {
+	Label      string
+	Summary    string
+	States     []RepeatState
+	ReturnType TypeExpr
+	Body       *BlockStmt
+	Span       Span
 }
 
-func (*ErrorExpr) exprNode()       {}
-func (e *ErrorExpr) GetSpan() Span { return e.Span }
+type RepeatState struct {
+	Name string
+	Type TypeExpr
+	Init Expr
+	Span Span
+}
+
+func (*RepeatExpr) exprNode()       {}
+func (e *RepeatExpr) GetSpan() Span { return e.Span }
+
+// SanitizeIdent converts a name into a C/Rust-safe identifier segment.
+func SanitizeIdent(s string) string {
+	if s == "" {
+		return "ube"
+	}
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			out = append(out, c)
+		} else {
+			out = append(out, '_')
+		}
+	}
+	if len(out) == 0 {
+		return "ube"
+	}
+	if out[0] >= '0' && out[0] <= '9' {
+		out = append([]byte{'_'}, out...)
+	}
+	return string(out)
+}

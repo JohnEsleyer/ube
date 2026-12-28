@@ -2,143 +2,113 @@ package loader
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/ube-lang/ube-native/pkg/ast"
 	"github.com/ube-lang/ube-native/pkg/parser"
 )
 
-type loadedEntry struct {
-	prog   *ast.Program
-	prefix string
-	src    []byte
-}
-
-// Loader parses an entry .ube file and recursively resolves all `import` declarations.
-type Loader struct {
-	cache      map[string]*loadedEntry
-	inProgress map[string]bool
-	stack      []string
-	usedPrefix map[string]bool
-}
-
-// Load parses path and recursively loads all imported .ube modules relative to each importer.
-func Load(path string) (*ast.Program, []byte, error) {
-	l := &Loader{
-		cache:      make(map[string]*loadedEntry),
-		inProgress: make(map[string]bool),
-		usedPrefix: make(map[string]bool),
-	}
-	entry, err := l.loadFile(path, true)
-	if err != nil {
-		return nil, nil, err
-	}
-	return entry.prog, entry.src, nil
-}
-
-func (l *Loader) loadFile(path string, isRoot bool) (*loadedEntry, error) {
-	absPath, err := filepath.Abs(path)
-	if err != nil {
-		absPath = filepath.Clean(path)
-	}
-	if entry, ok := l.cache[absPath]; ok {
-		return entry, nil
-	}
-	if l.inProgress[absPath] {
-		chain := append(append([]string{}, l.stack...), absPath)
-		return nil, fmt.Errorf("%s: [E0432] circular import detected: %s", path, strings.Join(chain, " -> "))
-	}
-
-	src, err := os.ReadFile(path)
+// Load discovers and parses all .ube files in a project directory (or the
+// project directory containing the given .ube file).
+// Rule: every file declares exactly one world, one contract, or one unit.
+func Load(path string) (*ast.Project, error) {
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	prog, err := parser.Parse(path, string(src))
+	root := path
+	if !info.IsDir() {
+		root = filepath.Dir(path)
+	}
+	root = filepath.Clean(root)
+
+	var files []string
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+				if p != root {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		if strings.HasSuffix(p, ".ube") {
+			files = append(files, p)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
+	sort.Strings(files)
+	if len(files) == 0 {
+		return nil, fmt.Errorf("no .ube files found in %s", root)
+	}
 
-	prefix := l.assignPrefix(path, prog, isRoot)
-	entry := &loadedEntry{prog: prog, prefix: prefix, src: src}
+	proj := &ast.Project{
+		RootDir:          root,
+		Contracts:        make(map[string]*ast.ContractDecl),
+		Units:            make(map[string]*ast.UnitDecl),
+		ContractPrograms: make(map[string]*ast.Program),
+		UnitPrograms:     make(map[string]*ast.Program),
+	}
 
-	l.inProgress[absPath] = true
-	l.stack = append(l.stack, absPath)
-	defer func() {
-		delete(l.inProgress, absPath)
-		l.stack = l.stack[:len(l.stack)-1]
-	}()
-
-	dir := filepath.Dir(path)
-	for _, imp := range prog.Imports {
-		resolved, err := resolveImportPath(dir, imp)
+	for _, f := range files {
+		src, err := os.ReadFile(f)
 		if err != nil {
 			return nil, err
 		}
-		dep, err := l.loadFile(resolved, false)
+		prog, err := parser.Parse(f, string(src))
 		if err != nil {
 			return nil, err
 		}
-		imp.Program = dep.prog
-		imp.Prefix = dep.prefix
+		kinds := 0
+		if prog.World != nil {
+			kinds++
+		}
+		if prog.Contract != nil {
+			kinds++
+		}
+		if prog.Unit != nil {
+			kinds++
+		}
+		if kinds == 0 {
+			return nil, fmt.Errorf("%s: file must declare one 'world', 'contract', or 'unit'", f)
+		}
+		if kinds > 1 {
+			return nil, fmt.Errorf("%s: one file = one sealed logic unit (found multiple world/contract/unit declarations)", f)
+		}
+		proj.Programs = append(proj.Programs, prog)
+		if prog.World != nil {
+			if proj.World != nil {
+				return nil, fmt.Errorf("%s: duplicate world declaration (already defined in %s)", f, proj.WorldFile)
+			}
+			proj.World = prog.World
+			proj.WorldFile = f
+		}
+		if prog.Contract != nil {
+			if _, dup := proj.Contracts[prog.Contract.Name]; dup {
+				return nil, fmt.Errorf("%s: duplicate contract %q", f, prog.Contract.Name)
+			}
+			proj.Contracts[prog.Contract.Name] = prog.Contract
+			proj.ContractPrograms[prog.Contract.Name] = prog
+		}
+		if prog.Unit != nil {
+			if _, dup := proj.Units[prog.Unit.Name]; dup {
+				return nil, fmt.Errorf("%s: duplicate unit %q", f, prog.Unit.Name)
+			}
+			proj.Units[prog.Unit.Name] = prog.Unit
+			proj.UnitPrograms[prog.Unit.Name] = prog
+		}
 	}
 
-	l.cache[absPath] = entry
-	return entry, nil
-}
-
-func (l *Loader) assignPrefix(path string, prog *ast.Program, isRoot bool) string {
-	if isRoot {
-		base := "main"
-		if prog.Package != "" {
-			base = ast.SanitizeIdent(prog.Package)
-		}
-		l.usedPrefix[base] = true
-		return base
-	}
-	base := ast.DefaultImportAlias(path)
-	if prog.Package != "" && prog.Package != "main" {
-		base = ast.SanitizeIdent(prog.Package)
-	}
-	if base == "" || base == "main" {
-		base = ast.DefaultImportAlias(path)
-	}
-	if base == "" || base == "main" {
-		base = "mod"
-	}
-	cand := base
-	n := 2
-	for l.usedPrefix[cand] {
-		cand = fmt.Sprintf("%s_%d", base, n)
-		n++
-	}
-	l.usedPrefix[cand] = true
-	return cand
-}
-
-func resolveImportPath(baseDir string, imp *ast.ImportDecl) (string, error) {
-	if imp.Path == "" {
-		return "", fmt.Errorf("%s: [E0432] empty import path", imp.Span)
-	}
-	var candidates []string
-	if filepath.IsAbs(imp.Path) {
-		candidates = append(candidates, imp.Path)
-		if !strings.HasSuffix(imp.Path, ".ube") {
-			candidates = append(candidates, imp.Path+".ube")
-		}
-	} else {
-		joined := filepath.Join(baseDir, imp.Path)
-		candidates = append(candidates, joined)
-		if !strings.HasSuffix(imp.Path, ".ube") {
-			candidates = append(candidates, joined+".ube")
-		}
-	}
-	for _, c := range candidates {
-		info, err := os.Stat(c)
-		if err == nil && !info.IsDir() {
-			return c, nil
-		}
-	}
-	return "", fmt.Errorf("%s: [E0432] cannot resolve import %q (searched: %s)", imp.Span, imp.Path, strings.Join(candidates, ", "))
+	return proj, nil
 }

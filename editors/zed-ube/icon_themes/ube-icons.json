@@ -1,0 +1,33 @@
+{
+  "$schema": "https://zed.dev/schema/icon_themes/v0.2.0.json",
+  "name": "Ube Icons",
+  "author": "Ube Language Contributors",
+  "themes": [
+    {
+      "name": "Ube Icons",
+      "appearance": "dark",
+      "file_stems": {},
+      "file_suffixes": {
+        "ube": "ube"
+      },
+      "file_icons": {
+        "ube": {
+          "path": "./icons/ube.svg"
+        }
+      }
+    },
+    {
+      "name": "Ube Icons Light",
+      "appearance": "light",
+      "file_stems": {},
+      "file_suffixes": {
+        "ube": "ube"
+      },
+      "file_icons": {
+        "ube": {
+          "path": "./icons/ube.svg"
+        }
+      }
+    }
+  ]
+}

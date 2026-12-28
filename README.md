@@ -1,36 +1,68 @@
-# Ube Native
+# Ube (`0.0.1-alpha`)
 
-An easier, faster-compiling systems/game prototyping language with a **hybrid two-output architecture**:
+A contract-walled, typed-flow programming language built for human clarity in the AI coding era.
 
-- **Primary backend (`ube build` / `ube run`):** Emits C99/C11 (one `.c` + `.h` per package) with `#line` directives, content-addressed `.o` caching, and optional `--lib` (`.so`/`.dylib`/`.dll`) for native hot reload with a Rust host.
-- **Graduation tool (`ube eject`):** Emits clean, idiomatic, dependency-free Rust directly from the **pre-monomorphization** typed AST.
+> Every file is a single sealed `world`, `contract`, or `unit`. Units communicate only across formal contracts (`require`, `ensure`, `uses`), execution flow is a statically typed forward DAG (`step`, `next`, `branch`, `route`, `repeat`, `call`, `done`, `fail`), and plain-English narratives (`summary`, `intent`, `#tags`) are first-class AST nodes.
 
-## Design Principles
+## Features
 
-- **Native value layout:** Stack structs by default, contiguous inline `[]Struct` slices, 64-bit native pointers, C-compatible ABI layout.
-- **Easy Rust ownership:** Default immutable `let`, explicit `move x`, keyword loans (`view T`, `mut T`), deterministic RAII `Drop`, `T?`, `T ! E`, `?`, `or_else`, exhaustive `match` — no `'a` lifetime sigils.
-- **Zero-friction Rust ejection:**
-  - Named fields + optional `forward` method list (no anonymous struct embedding)
-  - `Enum::Variant` with `::` everywhere
-  - `thread::spawn` + `channel[T]()` (`Sender[T]`, `Receiver[T]`) + `try_recv()`
-  - Explicit `Arena` value with `.reset()` (no implicit auto-arena loop magic)
-  - `Pool[T]` / `Handle[T]` as a plain generic library type in `std/pool`
-  - RAII `Drop` first, minimal `defer` fallback
-  - `view s: string` -> `&str`, `view xs: []T` -> `&[T]`, `mut xs: []T` -> `&mut Vec<T>`
+- **Sealed Contract Walls (`contract` + `world`)** — explicit types, signatures, `require`/`ensure` clauses, and `uses` capabilities (`pure` or named effects). Wired together in a single `world.ube`.
+- **One File = One Unit (`unit`)** — no free-form file imports or shared helper sprawl; embedded `verify` tests live right inside each unit.
+- **Statically Typed Execution Flow** — functions are explicit forward-only step graphs checked for reachability (`E0701`), cycles (`E0702`), closed paths (`E0703`), effect purity (`E0704`), and port isolation (`E0705`).
+- **First-Layer Narratives** — mandatory `summary`, `intent`, and `step` descriptions (`E0601`) power terminal maps, storyboards, tag search, and **Ube Lens**.
+- **Multiple Targets** — C11 native (`ube build` / `run` / `verify` with `--trace`), Safe Rust (`ube eject`), and WASI Preview 2 WIT (`ube emit-wit`).
 
 ## Quick Start
 
 ```bash
 go build -o ube ./cmd/ube
-./ube check examples/game.ube
-./ube build examples/game.ube -o game
-./ube run examples/game.ube
-./ube build --lib examples/hotlib.ube -o libhot.so
-./ube eject examples/game.ube -o game.rs
-./ube eject examples/game.ube -o game.rs --safe-exports --prod
-./ube eject examples/game.ube -o game.rs --safe-exports --prelude my_runtime::prelude::* --prod
+
+./ube check examples/shop
+./ube map examples/shop
+./ube story examples/shop
+./ube search examples/shop "#billing"
+./ube slice examples/shop PricingEngine
+./ube verify examples/shop
+./ube emit-wit examples/shop
+./ube eject examples/shop -o shop.rs
+./ube ui examples/shop
 ```
 
-- **Multi-file modules:** `import "bot" as bot` (or `import "bot"` using the default alias) resolves relative `.ube` files with cycle detection and emits per-module `.h`/`.c` files for C11 or inline `pub mod` blocks for Rust.
-- **Discard identifier:** `_` is supported in `let _ = expr`, function parameters (`_: i32`), `for _ in ...`, `while let _ = ...`, and match bindings (`Command::Move(dx, _)`).
-- **Eject modes:** Plain `ube eject` emits standalone C-ABI Rust (`#[no_mangle] pub extern "C" fn`). Pass `--safe-exports`, `--prelude <path>`, and/or `--prod` for safe Rust module output.
+## CLI Commands
+
+| Command | Description |
+|---|---|
+| `ube check <dir\|file>` | Parse and verify contracts, effects, and typed step DAGs |
+| `ube map <dir\|file> [--json]` | Print the world graph and contract walls |
+| `ube story <dir\|file> [unit]` | Print the comments-only narrative storyboard |
+| `ube search <dir\|file> <query>` | Search summaries, intents, steps, and `#tags` |
+| `ube slice <dir\|file> <unit>` | Emit minimal contract-bounded context for AI |
+| `ube verify <dir\|file> [--trace]` | Compile and run embedded `verify` tests with contract traps |
+| `ube build <dir\|file> [-o out]` | Compile project to a native binary via C11 |
+| `ube run <dir\|file> [--trace]` | Compile and execute the world entry |
+| `ube emit-wit <dir\|file> [-o out]` | Emit WASI Preview 2 `.wit` interfaces |
+| `ube eject <dir\|file> [-o out]` | Eject project to safe Rust traits and modules |
+| `ube ui <dir\|file> [--addr :7777]` | Launch the embedded **Ube Lens** web explorer |
+| `ube explain <E0xxx>` | Explain a diagnostic code |
+
+## Example Layout (`examples/shop/`)
+
+```text
+examples/shop/
+├── world.ube                 # Wires units to contracts
+├── contracts/
+│   ├── pricing.ube           # Sealed Pricing contract (require/ensure/uses)
+│   └── tax_table.ube         # Sealed TaxTable contract
+└── units/
+    ├── pricing.ube           # PricingEngine unit + verify test
+    └── tax_service.ube       # TaxService unit + verify test
+```
+
+## Editor Extensions
+
+- **VS Code:** run `./install_vscode.sh` (`editors/vscode-ube-native/`).
+- **Zed:** install as a dev extension from `editors/zed-ube/` (includes Tree-sitter grammar, folding, outline, and minimal `UBE` file icon).
+
+## Version
+
+`0.0.1-alpha`

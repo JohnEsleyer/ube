@@ -14,42 +14,58 @@ type TokenKind int
 const (
 	TokEOF TokenKind = iota
 	TokIdent
+	TokTag // #billing, #wall-call
 	TokInt
 	TokFloat
 	TokString
 
-	// Keywords
-	TokPackage
-	TokImport
+	// Glass-box architecture keywords
+	TokWorld
+	TokContract
+	TokUnit
+	TokImplements
+	TokRequires
+	TokNeeds
+	TokEntry
+	TokSummary
+	TokIntent
+	TokTags
+	TokUses
+	TokPure
+	TokRequire
+	TokEnsure
+	TokVerify
+	TokAssert
+
+	// Typed execution-flow keywords
+	TokStep
+	TokNext
+	TokBranch
+	TokRoute
+	TokRepeat
+	TokAgain
+	TokFinish
+	TokCall
+	TokDone
+	TokFail
+
+	// Core language keywords
 	TokStruct
 	TokEnum
-	TokTrait
 	TokFn
 	TokLet
 	TokMut
 	TokView
 	TokMove
-	TokReturn
+	TokAs
 	TokIf
 	TokElse
-	TokWhile
-	TokFor
-	TokIn
-	TokMatch
-	TokBreak
-	TokContinue
-	TokDefer
-	TokExport
-	TokExtern
-	TokConst
-	TokForward
 	TokTrue
 	TokFalse
 	TokNone
 	TokOrElse
-	TokError
 
-	// Operators & punctuation
+	// Punctuation & operators
 	TokLParen     // (
 	TokRParen     // )
 	TokLBrace     // {
@@ -83,40 +99,50 @@ const (
 	TokSlashEq    // /=
 	TokAndAnd     // &&
 	TokOrOr       // ||
-	TokPipe       // |
 	TokUnderscore // _
 )
 
 var keywords = map[string]TokenKind{
-	"package":  TokPackage,
-	"import":   TokImport,
-	"struct":   TokStruct,
-	"enum":     TokEnum,
-	"trait":    TokTrait,
-	"fn":       TokFn,
-	"let":      TokLet,
-	"mut":      TokMut,
-	"view":     TokView,
-	"move":     TokMove,
-	"return":   TokReturn,
-	"if":       TokIf,
-	"else":     TokElse,
-	"while":    TokWhile,
-	"for":      TokFor,
-	"in":       TokIn,
-	"match":    TokMatch,
-	"break":    TokBreak,
-	"continue": TokContinue,
-	"defer":    TokDefer,
-	"export":   TokExport,
-	"extern":   TokExtern,
-	"const":    TokConst,
-	"forward":  TokForward,
-	"true":     TokTrue,
-	"false":    TokFalse,
-	"none":     TokNone,
-	"or_else":  TokOrElse,
-	"error":    TokError,
+	"world":      TokWorld,
+	"contract":   TokContract,
+	"unit":       TokUnit,
+	"implements": TokImplements,
+	"requires":   TokRequires,
+	"needs":      TokNeeds,
+	"entry":      TokEntry,
+	"summary":    TokSummary,
+	"intent":     TokIntent,
+	"tags":       TokTags,
+	"uses":       TokUses,
+	"pure":       TokPure,
+	"require":    TokRequire,
+	"ensure":     TokEnsure,
+	"verify":     TokVerify,
+	"assert":     TokAssert,
+	"step":       TokStep,
+	"next":       TokNext,
+	"branch":     TokBranch,
+	"route":      TokRoute,
+	"repeat":     TokRepeat,
+	"again":      TokAgain,
+	"finish":     TokFinish,
+	"call":       TokCall,
+	"done":       TokDone,
+	"fail":       TokFail,
+	"struct":     TokStruct,
+	"enum":       TokEnum,
+	"fn":         TokFn,
+	"let":        TokLet,
+	"mut":        TokMut,
+	"view":       TokView,
+	"move":       TokMove,
+	"as":         TokAs,
+	"if":         TokIf,
+	"else":       TokElse,
+	"true":       TokTrue,
+	"false":      TokFalse,
+	"none":       TokNone,
+	"or_else":    TokOrElse,
 }
 
 type Token struct {
@@ -126,14 +152,10 @@ type Token struct {
 }
 
 func (t Token) String() string {
-	return fmt.Sprintf("%s(%q) at %s", kindName(t.Kind), t.Text, t.Span)
-}
-
-func kindName(k TokenKind) string {
-	if k == TokEOF {
-		return "EOF"
+	if t.Kind == TokEOF {
+		return fmt.Sprintf("EOF at %s", t.Span)
 	}
-	return fmt.Sprintf("Tok#%d", int(k))
+	return fmt.Sprintf("Tok#%d(%q) at %s", int(t.Kind), t.Text, t.Span)
 }
 
 type Lexer struct {
@@ -145,12 +167,7 @@ type Lexer struct {
 }
 
 func New(file, src string) *Lexer {
-	return &Lexer{
-		src:    src,
-		file:   file,
-		line:   1,
-		column: 1,
-	}
+	return &Lexer{src: src, file: file, line: 1, column: 1}
 }
 
 func (l *Lexer) Tokenize() ([]Token, error) {
@@ -169,7 +186,7 @@ func (l *Lexer) Tokenize() ([]Token, error) {
 }
 
 func (l *Lexer) span() ast.Span {
-	return ast.Span{File: l.file, Line: l.line, Column: l.column}
+	return ast.Span{File: l.file, Line: l.line, Column: l.column, EndLine: l.line}
 }
 
 func (l *Lexer) peek() rune {
@@ -243,6 +260,24 @@ func (l *Lexer) Next() (Token, error) {
 
 	r := l.peek()
 
+	// Searchable narrative tag: #billing, #wall-call, #guard
+	if r == '#' {
+		start := l.pos
+		l.advance()
+		if !unicode.IsLetter(l.peek()) && l.peek() != '_' {
+			return Token{}, fmt.Errorf("%s: expected tag identifier after '#'", sp)
+		}
+		for l.pos < len(l.src) {
+			c := l.peek()
+			if unicode.IsLetter(c) || unicode.IsDigit(c) || c == '_' || c == '-' {
+				l.advance()
+			} else {
+				break
+			}
+		}
+		return Token{Kind: TokTag, Text: l.src[start:l.pos], Span: sp}, nil
+	}
+
 	// Identifiers and keywords
 	if unicode.IsLetter(r) || r == '_' {
 		start := l.pos
@@ -278,12 +313,11 @@ func (l *Lexer) Next() (Token, error) {
 				l.advance()
 			}
 		}
-		text := l.src[start:l.pos]
 		kind := TokInt
 		if isFloat {
 			kind = TokFloat
 		}
-		return Token{Kind: kind, Text: text, Span: sp}, nil
+		return Token{Kind: kind, Text: l.src[start:l.pos], Span: sp}, nil
 	}
 
 	// String literal
@@ -317,10 +351,10 @@ func (l *Lexer) Next() (Token, error) {
 			return Token{}, fmt.Errorf("%s: unterminated string literal", sp)
 		}
 		l.advance()
+		sp.EndLine = l.line
 		return Token{Kind: TokString, Text: sb.String(), Span: sp}, nil
 	}
 
-	// Two-char tokens
 	c := l.advance()
 	next := l.peek()
 	switch c {
@@ -391,13 +425,13 @@ func (l *Lexer) Next() (Token, error) {
 			l.advance()
 			return Token{Kind: TokAndAnd, Text: "&&", Span: sp}, nil
 		}
-		return Token{}, fmt.Errorf("%s: unexpected '&' (Ube Native uses 'view'/'mut' instead of '&')", sp)
+		return Token{}, fmt.Errorf("%s: unexpected '&' (Ube uses 'view'/'mut' instead of '&')", sp)
 	case '|':
 		if next == '|' {
 			l.advance()
 			return Token{Kind: TokOrOr, Text: "||", Span: sp}, nil
 		}
-		return Token{Kind: TokPipe, Text: "|", Span: sp}, nil
+		return Token{}, fmt.Errorf("%s: unexpected '|'", sp)
 	case '(':
 		return Token{Kind: TokLParen, Text: "(", Span: sp}, nil
 	case ')':

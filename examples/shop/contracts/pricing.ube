@@ -1,0 +1,25 @@
+contract Pricing {
+    summary "Computes final order totals without touching inventory or network."
+    tags    #billing #pure
+
+    struct CartItem {
+        summary "A single line item in a shopping cart."
+        unit_cents: i64,
+        qty: i32,
+    }
+
+    struct Quote {
+        summary "Final calculated quote breakdown in cents."
+        subtotal_cents: i64,
+        discount_cents: i64,
+        total_cents: i64,
+    }
+
+    fn quote(view items: []CartItem, coupon_pct: i32) -> Quote ! string {
+        intent "Calculate discounted total from line items and an optional coupon."
+        require coupon_pct >= 0 && coupon_pct <= 90 "coupon must be within 0..=90%"
+        require len(items) > 0                      "cart cannot be empty"
+        ensure  result.total_cents >= 0             "total can never go negative"
+        uses    pure
+    }
+}

@@ -1,0 +1,32 @@
+unit TaxService {
+    summary    "Applies a flat 10% sales tax rate to taxable order amounts."
+    tags       #tax #deterministic
+    implements TaxTable
+}
+
+fn compute(taxed_base: i64) -> i64 ! string {
+    intent "Multiply taxable base by 10% using integer cents math."
+    uses   pure
+    entry  validate
+
+    step validate "Reject negative taxable bases" #guard
+        (taxed_base: i64)
+    {
+        branch taxed_base < 0 {
+            true  => fail "negative taxable base"
+            false => next calculate(taxed_base)
+        }
+    }
+
+    step calculate "Apply flat 10% tax rate" #tax
+        (taxed_base: i64)
+    {
+        let tax = taxed_base / 10
+        done tax
+    }
+}
+
+verify "computes 10% tax on 1000 cents" {
+    let t = compute(1000) or_else 0
+    assert t == 100 "expected 100 cents tax"
+}

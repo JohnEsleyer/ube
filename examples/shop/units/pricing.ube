@@ -1,0 +1,58 @@
+unit PricingEngine {
+    summary    "Calculates discounted order quotes with tax."
+    tags       #billing #checkout #deterministic
+    implements Pricing
+    requires   TaxTable
+}
+
+fn quote(view items: []CartItem, coupon_pct: i32) -> Quote ! string {
+    intent "Compute a final quote from cart items and a bounded coupon."
+    uses   pure
+    entry  validate
+
+    step validate "Check cart items and sum raw subtotal" #guard
+        (items: view []CartItem, coupon_pct: i32)
+    {
+        let subtotal = repeat sum_items "Accumulate unit_cents * qty"
+            (acc: i64 = 0, idx: usize = 0) -> i64 ! string
+        {
+            branch idx >= len(items) {
+                true  => finish acc
+                false => {
+                    let it = items[idx]
+                    branch it.unit_cents < 0 || it.qty <= 0 {
+                        true  => fail "invalid cart item"
+                        false => again(acc + it.unit_cents * (it.qty as i64), idx + 1)
+                    }
+                }
+            }
+        }?
+        next apply_coupon(subtotal, coupon_pct)
+    }
+
+    step apply_coupon "Subtract percentage coupon" #discount
+        (subtotal: i64, coupon_pct: i32)
+    {
+        let discount = (subtotal * (coupon_pct as i64)) / 100
+        next fetch_tax(subtotal, discount, subtotal - discount)
+    }
+
+    step fetch_tax "Query TaxTable contract for final tax" #wall-call
+        (subtotal: i64, discount: i64, taxed_base: i64)
+    {
+        let tax = call TaxTable::compute(taxed_base)?
+        done Quote {
+            subtotal_cents: subtotal,
+            discount_cents: discount,
+            total_cents:    taxed_base + tax,
+        }
+    }
+}
+
+verify "applies 10% coupon and 10% tax cleanly" {
+    let items: []CartItem = [CartItem { unit_cents: 1000, qty: 2 }]
+    let q = quote(view items, 10) or_else Quote { subtotal_cents: 0, discount_cents: 0, total_cents: -1 }
+    assert q.subtotal_cents == 2000 "subtotal should be 2000"
+    assert q.discount_cents == 200  "discount should be 200"
+    assert q.total_cents == 1980    "total should be 1980"
+}

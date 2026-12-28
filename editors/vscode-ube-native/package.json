@@ -1,8 +1,8 @@
 {
   "name": "ube-native",
-  "displayName": "Ube Native",
-  "description": "Syntax highlighting for Ube Native (.ube)",
-  "version": "0.1.0",
+  "displayName": "Ube Language",
+  "description": "Syntax highlighting, folding, snippets, and icons for Ube 0.0.1-alpha (.ube)",
+  "version": "0.0.1",
   "publisher": "ube-lang",
   "engines": {
     "vscode": "^1.75.0"
@@ -16,7 +16,6 @@
         "id": "ube",
         "aliases": [
           "Ube",
-          "Ube Native",
           "ube"
         ],
         "extensions": [
@@ -32,7 +31,7 @@
     "iconThemes": [
       {
         "id": "ube-native-icons",
-        "label": "Ube Native Icons",
+        "label": "Ube Icons",
         "path": "./icons/ube-icon-theme.json"
       }
     ],
@@ -41,6 +40,12 @@
         "language": "ube",
         "scopeName": "source.ube",
         "path": "./syntaxes/ube.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "ube",
+        "path": "./snippets/ube.json"
       }
     ]
   }

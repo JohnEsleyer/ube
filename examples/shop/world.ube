@@ -1,0 +1,9 @@
+world ShopApp {
+    summary "E-commerce checkout pricing pipeline connecting TaxService and PricingEngine."
+    tags    #shop #checkout
+
+    unit TaxService    implements TaxTable
+    unit PricingEngine implements Pricing  needs { TaxTable: TaxService }
+
+    entry PricingEngine::quote
+}

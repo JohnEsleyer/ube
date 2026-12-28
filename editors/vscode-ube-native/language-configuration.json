@@ -12,12 +12,24 @@
     ["{", "}"],
     ["[", "]"],
     ["(", ")"],
-    ["\"", "\""]
+    ["\"", "\""],
+    ["/*", "*/"]
   ],
   "surroundingPairs": [
     ["{", "}"],
     ["[", "]"],
     ["(", ")"],
     ["\"", "\""]
-  ]
+  ],
+  "indentationRules": {
+    "increaseIndentPattern": "^.*\\{\\s*$",
+    "decreaseIndentPattern": "^\\s*\\}.*$"
+  },
+  "folding": {
+    "offSide": false,
+    "markers": {
+      "start": "^\\s*(world|contract|unit|fn|step|repeat|branch|route|struct|enum|verify)\\b.*\\{?\\s*$",
+      "end": "^\\s*\\}\\s*$"
+    }
+  }
 }
