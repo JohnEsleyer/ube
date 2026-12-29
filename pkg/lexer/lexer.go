@@ -26,6 +26,8 @@ const (
 	TokImplements
 	TokRequires
 	TokNeeds
+	TokUse
+	TokExport
 	TokEntry
 	TokSummary
 	TokIntent
@@ -109,6 +111,8 @@ var keywords = map[string]TokenKind{
 	"implements": TokImplements,
 	"requires":   TokRequires,
 	"needs":      TokNeeds,
+	"use":        TokUse,
+	"export":     TokExport,
 	"entry":      TokEntry,
 	"summary":    TokSummary,
 	"intent":     TokIntent,

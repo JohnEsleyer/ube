@@ -138,6 +138,10 @@ func (p *Parser) parseProgram(file string) (*ast.Program, error) {
 				return nil, err
 			}
 			prog.Verifies = append(prog.Verifies, vd)
+		case lexer.TokUse:
+			return nil, fmt.Errorf("%s: units stay import-free; declare 'use' inside world.ube instead", tok.Span)
+		case lexer.TokExport:
+			return nil, fmt.Errorf("%s: 'export' is only allowed inside world.ube", tok.Span)
 		default:
 			if tok.Kind == lexer.TokIdent && (tok.Text == "import" || tok.Text == "package") {
 				return nil, fmt.Errorf("%s: '%s' was removed in Ube 0.0.1-alpha; declare a sealed 'unit', 'contract', or 'world' instead", tok.Span, tok.Text)
@@ -170,6 +174,48 @@ func (p *Parser) parseWorldDecl() (*ast.WorldDecl, error) {
 		case lexer.TokTags:
 			p.advance()
 			w.Tags = append(w.Tags, p.parseTags()...)
+		case lexer.TokUse:
+			uTok := p.advance()
+			pkg, err := p.expect(lexer.TokIdent, "package name")
+			if err != nil {
+				return nil, err
+			}
+			alias := pkg.Text
+			if p.match(lexer.TokAs) {
+				a, err := p.expect(lexer.TokIdent, "package alias")
+				if err != nil {
+					return nil, err
+				}
+				alias = a.Text
+			}
+			w.Uses = append(w.Uses, ast.WorldUse{
+				Package: pkg.Text,
+				Alias:   alias,
+				Span:    uTok.Span,
+			})
+		case lexer.TokExport:
+			eTok := p.advance()
+			var kind string
+			switch p.peek().Kind {
+			case lexer.TokContract:
+				p.advance()
+				kind = "contract"
+			case lexer.TokUnit:
+				p.advance()
+				kind = "unit"
+			default:
+				t := p.peek()
+				return nil, fmt.Errorf("%s: expected 'contract' or 'unit' after 'export', got %q", t.Span, t.Text)
+			}
+			sym, err := p.expect(lexer.TokIdent, kind+" name")
+			if err != nil {
+				return nil, err
+			}
+			w.Exports = append(w.Exports, ast.WorldExport{
+				Kind: kind,
+				Name: sym.Text,
+				Span: eTok.Span,
+			})
 		case lexer.TokUnit:
 			bTok := p.advance()
 			uName, err := p.expect(lexer.TokIdent, "unit name")
@@ -200,14 +246,25 @@ func (p *Parser) parseWorldDecl() (*ast.WorldDecl, error) {
 					if _, err := p.expect(lexer.TokColon, "':'"); err != nil {
 						return nil, err
 					}
-					tu, err := p.expect(lexer.TokIdent, "target unit name")
+					first, err := p.expect(lexer.TokIdent, "target unit or package name")
 					if err != nil {
 						return nil, err
 					}
+					targetPkg := ""
+					targetUnit := first.Text
+					if p.match(lexer.TokColonColon) {
+						sub, err := p.expect(lexer.TokIdent, "qualified target unit or foreign contract name")
+						if err != nil {
+							return nil, err
+						}
+						targetPkg = first.Text
+						targetUnit = sub.Text
+					}
 					b.Needs = append(b.Needs, ast.NeedBinding{
-						Contract:   nc.Text,
-						TargetUnit: tu.Text,
-						Span:       nc.Span,
+						Contract:      nc.Text,
+						TargetPackage: targetPkg,
+						TargetUnit:    targetUnit,
+						Span:          nc.Span,
 					})
 					if !p.match(lexer.TokComma) {
 						break

@@ -9,11 +9,13 @@ import (
 	"strings"
 
 	"github.com/ube-lang/ube-native/pkg/ast"
+	"github.com/ube-lang/ube-native/pkg/manifest"
 	"github.com/ube-lang/ube-native/pkg/parser"
 )
 
 // Load discovers and parses all .ube files in a project directory (or the
-// project directory containing the given .ube file).
+// project directory containing the given .ube file), plus any path dependencies
+// declared in ube.toml.
 // Rule: every file declares exactly one world, one contract, or one unit.
 func Load(path string) (*ast.Project, error) {
 	info, err := os.Stat(path)
@@ -25,6 +27,35 @@ func Load(path string) (*ast.Project, error) {
 		root = filepath.Dir(path)
 	}
 	root = filepath.Clean(root)
+	return loadProject(root, false, make(map[string]bool), make(map[string]*ast.Project))
+}
+
+func canonicalDir(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	return abs
+}
+
+func loadProject(root string, isLibrary bool, visiting map[string]bool, cache map[string]*ast.Project) (*ast.Project, error) {
+	canon := canonicalDir(root)
+	if cached, ok := cache[canon]; ok {
+		return cached, nil
+	}
+	if visiting[canon] {
+		return nil, fmt.Errorf("circular dependency detected involving %s", root)
+	}
+	visiting[canon] = true
+	defer delete(visiting, canon)
+
+	man, err := manifest.Load(root)
+	if err != nil {
+		return nil, err
+	}
 
 	var files []string
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
@@ -54,11 +85,16 @@ func Load(path string) (*ast.Project, error) {
 	}
 
 	proj := &ast.Project{
-		RootDir:          root,
-		Contracts:        make(map[string]*ast.ContractDecl),
-		Units:            make(map[string]*ast.UnitDecl),
-		ContractPrograms: make(map[string]*ast.Program),
-		UnitPrograms:     make(map[string]*ast.Program),
+		RootDir:           root,
+		Contracts:         make(map[string]*ast.ContractDecl),
+		Units:             make(map[string]*ast.UnitDecl),
+		ContractPrograms:  make(map[string]*ast.Program),
+		UnitPrograms:      make(map[string]*ast.Program),
+		Manifest:          man,
+		Dependencies:      make(map[string]*ast.Project),
+		IsLibrary:         isLibrary,
+		ExportedContracts: make(map[string]bool),
+		ExportedUnits:     make(map[string]bool),
 	}
 
 	for _, f := range files {
@@ -110,5 +146,63 @@ func Load(path string) (*ast.Project, error) {
 		}
 	}
 
+	if man != nil && man.Name != "" {
+		proj.PackageName = man.Name
+	} else if proj.World != nil {
+		proj.PackageName = proj.World.Name
+	} else {
+		proj.PackageName = filepath.Base(root)
+	}
+	if man != nil && man.Foreign.HasAny() {
+		proj.IsForeign = true
+	}
+
+	// Determine public export surface.
+	// - If world.ube exists, ONLY explicitly exported contracts/units are public.
+	// - If there is no world.ube (contract-only or foreign contract-only library),
+	//   all contracts in contracts/ are exported publicly.
+	if proj.World != nil {
+		for _, exp := range proj.World.Exports {
+			if exp.Kind == "contract" {
+				proj.ExportedContracts[exp.Name] = true
+			} else if exp.Kind == "unit" {
+				proj.ExportedUnits[exp.Name] = true
+			}
+		}
+	} else {
+		for cn := range proj.Contracts {
+			proj.ExportedContracts[cn] = true
+		}
+	}
+
+	// Resolve dependencies declared in ube.toml.
+	if man != nil {
+		depNames := make([]string, 0, len(man.Dependencies))
+		for n := range man.Dependencies {
+			depNames = append(depNames, n)
+		}
+		sort.Strings(depNames)
+		for _, name := range depNames {
+			spec := man.Dependencies[name]
+			if spec.Path == "" {
+				if spec.Source == "registry" || spec.Version != "" {
+					return nil, fmt.Errorf("%s: dependency %q requests registry source (%s), which is not yet supported; use path = \"...\" in ube.toml", filepath.Join(root, manifest.FileName), name, spec.Version)
+				}
+				return nil, fmt.Errorf("%s: dependency %q must specify path = \"...\"", filepath.Join(root, manifest.FileName), name)
+			}
+			depDir := spec.Path
+			if !filepath.IsAbs(depDir) {
+				depDir = filepath.Join(root, depDir)
+			}
+			depDir = filepath.Clean(depDir)
+			depProj, err := loadProject(depDir, true, visiting, cache)
+			if err != nil {
+				return nil, fmt.Errorf("loading dependency %q (%s): %w", name, depDir, err)
+			}
+			proj.Dependencies[name] = depProj
+		}
+	}
+
+	cache[canon] = proj
 	return proj, nil
 }

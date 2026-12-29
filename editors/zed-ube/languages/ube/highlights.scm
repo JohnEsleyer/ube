@@ -20,6 +20,8 @@
   "implements"
   "requires"
   "needs"
+  "use"
+  "export"
   "struct"
   "enum"
   "fn"

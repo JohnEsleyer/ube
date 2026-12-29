@@ -70,9 +70,27 @@ func Emit(cp *typecheck.CheckedProject) string {
 	if cp.Project.World != nil {
 		w := cp.Project.World
 		fmt.Fprintf(&sb, "/// %s\nworld %s {\n", w.Summary, toKebab(w.Name))
+		imported := make(map[string]bool)
+		fkeys := make([]string, 0, len(cp.ForeignContracts))
+		for k := range cp.ForeignContracts {
+			fkeys = append(fkeys, k)
+		}
+		sort.Strings(fkeys)
+		for _, fk := range fkeys {
+			fi := cp.ForeignContracts[fk]
+			if imported[fi.Contract] {
+				continue
+			}
+			imported[fi.Contract] = true
+			if fi.Config.WIT.Package != "" {
+				fmt.Fprintf(&sb, "  import %s/%s;\n", fi.Config.WIT.Package, toKebab(fi.Contract))
+			} else {
+				fmt.Fprintf(&sb, "  import %s;\n", toKebab(fi.Contract))
+			}
+		}
 		exported := make(map[string]bool)
 		for _, b := range w.Bindings {
-			if b.ContractName != "" && !exported[b.ContractName] {
+			if b.ContractName != "" && !exported[b.ContractName] && !imported[b.ContractName] {
 				fmt.Fprintf(&sb, "  export %s;\n", toKebab(b.ContractName))
 				exported[b.ContractName] = true
 			}

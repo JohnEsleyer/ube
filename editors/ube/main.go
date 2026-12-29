@@ -161,6 +161,12 @@ func cmdCheck(args []string) {
 	}
 	proj, cp := loadAndCheck(target)
 	info := fmt.Sprintf("%d contract(s), %d unit(s)", len(cp.Contracts), len(proj.Units))
+	if len(proj.Dependencies) > 0 {
+		info += fmt.Sprintf(", %d dep(s)", len(proj.Dependencies))
+	}
+	if len(cp.ForeignContracts) > 0 {
+		info += fmt.Sprintf(", %d foreign", len(cp.ForeignContracts))
+	}
 	if proj.World != nil {
 		info += fmt.Sprintf(", world %s", proj.World.Name)
 	}
@@ -325,6 +331,13 @@ func cmdBuildOrRun(args []string, execute bool, verify bool) {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+	if len(cOut.ForeignCDeps) > 0 && cOut.TypesHeader != "" {
+		typesFile := filepath.Join(tmpDir, "ube_types.h")
+		if err := os.WriteFile(typesFile, []byte(cOut.TypesHeader), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	}
 	bin := *outPath
 	if bin == "" {
 		if execute {
@@ -336,7 +349,20 @@ func cmdBuildOrRun(args []string, execute bool, verify bool) {
 
 	cc := findCC()
 	fmt.Printf("%s %s %s\n", cPurple("compiling"), cWhite(target), cDim("("+cc+")"))
-	ccArgs := []string{"-std=c11", "-o", bin, cFile}
+	ccArgs := []string{"-std=c11", "-I" + tmpDir, "-o", bin, cFile}
+	var ldFlags []string
+	for _, fd := range cOut.ForeignCDeps {
+		ccArgs = append(ccArgs, fd.Shim.CFlags...)
+		for _, src := range fd.Shim.Sources {
+			p := src
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(fd.RootDir, p)
+			}
+			ccArgs = append(ccArgs, p)
+		}
+		ldFlags = append(ldFlags, fd.Shim.LDFlags...)
+	}
+	ccArgs = append(ccArgs, ldFlags...)
 	if *release {
 		ccArgs = append([]string{"-O2"}, ccArgs...)
 	}

@@ -21,9 +21,6 @@ func MangleType(args []ast.TypeExpr) string {
 func typeName(t ast.TypeExpr) string {
 	switch x := t.(type) {
 	case *ast.NamedType:
-		if len(x.TypeArgs) > 0 {
-			return x.Name + MangleType(x.TypeArgs)
-		}
 		return x.Name
 	case *ast.SliceType:
 		return "slice_" + typeName(x.Elem)
@@ -40,12 +37,15 @@ func typeName(t ast.TypeExpr) string {
 // The original pre-monomorphization AST is preserved for `ube eject`.
 func Run(prog *ast.Program) *ast.Program {
 	out := &ast.Program{
-		Package: prog.Package,
-		Imports: prog.Imports,
-		Span:    prog.Span,
+		File:     prog.File,
+		World:    prog.World,
+		Contract: prog.Contract,
+		Unit:     prog.Unit,
+		Span:     prog.Span,
 	}
-	for _, d := range prog.Decls {
-		out.Decls = append(out.Decls, d)
-	}
+	out.Structs = append(out.Structs, prog.Structs...)
+	out.Enums = append(out.Enums, prog.Enums...)
+	out.Fns = append(out.Fns, prog.Fns...)
+	out.Verifies = append(out.Verifies, prog.Verifies...)
 	return out
 }

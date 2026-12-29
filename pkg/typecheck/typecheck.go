@@ -40,17 +40,33 @@ func (d Diagnostic) Error() string {
 	return fmt.Sprintf("%s: %s", d.Span, d.Message)
 }
 
+// BindingTarget records the resolved implementation behind a world `needs` entry.
+type BindingTarget struct {
+	PkgKey    string // "" for root, manifest pkg name for dependency
+	Alias     string // world `use` alias ("" for root)
+	UnitName  string // Ube unit name (empty for foreign contract wrappers)
+	Contract  string // contract name
+	IsForeign bool
+}
+
 // CheckedProject holds resolved contract/unit tables and verified types.
 type CheckedProject struct {
-	Project        *ast.Project
-	Structs        map[string]*ast.StructDecl
-	Enums          map[string]*ast.EnumDecl
-	Contracts      map[string]*ast.ContractDecl
-	ContractFns    map[string]*ast.ContractFnDecl // "Contract.fn"
-	UnitFns        map[string]*ast.FnDecl         // "Unit.fn"
-	UnitOfContract map[string]string              // contract -> wired unit name (from world)
-	UnitBindings   map[string]ast.WorldBinding    // unit -> binding
-	Diags          []Diagnostic
+	Project           *ast.Project
+	PkgKey            string                     // "" for root project, manifest/dir key for dependencies
+	Deps              map[string]*CheckedProject // dep manifest name -> checked dependency
+	UseAliases        map[string]string          // world alias -> dep manifest name
+	Structs           map[string]*ast.StructDecl
+	Enums             map[string]*ast.EnumDecl
+	Contracts         map[string]*ast.ContractDecl
+	ContractFns       map[string]*ast.ContractFnDecl     // "Contract.fn" (local + visible imported)
+	UnitFns           map[string]*ast.FnDecl             // "Unit.fn"
+	UnitOfContract    map[string]string                  // contract -> wired unit name (from world)
+	UnitBindings      map[string]ast.WorldBinding        // unit -> binding
+	UnitBindingKeys   map[string]BindingTarget           // "UnitName.ContractName" -> resolved target
+	ContractDefPkg    map[string]string                  // contract name -> defining PkgKey
+	ContractDeclOwner map[string]*CheckedProject         // contract name -> defining CheckedProject
+	ForeignContracts  map[string]ast.ForeignContractInfo // "PkgKey::Contract" -> foreign contract info
+	Diags             []Diagnostic
 }
 
 type varState struct {
@@ -78,20 +94,57 @@ type flowContext struct {
 }
 
 func Check(proj *ast.Project) (*CheckedProject, []Diagnostic) {
-	cp := &CheckedProject{
-		Project:        proj,
-		Structs:        make(map[string]*ast.StructDecl),
-		Enums:          make(map[string]*ast.EnumDecl),
-		Contracts:      make(map[string]*ast.ContractDecl),
-		ContractFns:    make(map[string]*ast.ContractFnDecl),
-		UnitFns:        make(map[string]*ast.FnDecl),
-		UnitOfContract: make(map[string]string),
-		UnitBindings:   make(map[string]ast.WorldBinding),
+	checked := make(map[*ast.Project]*CheckedProject)
+	cp := checkProject(proj, "", checked)
+	return cp, cp.Diags
+}
+
+func checkProject(proj *ast.Project, pkgKey string, cache map[*ast.Project]*CheckedProject) *CheckedProject {
+	if existing, ok := cache[proj]; ok {
+		return existing
 	}
 
-	// Pass 1: Register contracts, structs, enums, and units.
+	cp := &CheckedProject{
+		Project:           proj,
+		PkgKey:            pkgKey,
+		Deps:              make(map[string]*CheckedProject),
+		UseAliases:        make(map[string]string),
+		Structs:           make(map[string]*ast.StructDecl),
+		Enums:             make(map[string]*ast.EnumDecl),
+		Contracts:         make(map[string]*ast.ContractDecl),
+		ContractFns:       make(map[string]*ast.ContractFnDecl),
+		UnitFns:           make(map[string]*ast.FnDecl),
+		UnitOfContract:    make(map[string]string),
+		UnitBindings:      make(map[string]ast.WorldBinding),
+		UnitBindingKeys:   make(map[string]BindingTarget),
+		ContractDefPkg:    make(map[string]string),
+		ContractDeclOwner: make(map[string]*CheckedProject),
+		ForeignContracts:  make(map[string]ast.ForeignContractInfo),
+	}
+	cache[proj] = cp
+
+	// Pass 0: Check dependencies first in their own sealed scopes.
+	depNames := make([]string, 0, len(proj.Dependencies))
+	for n := range proj.Dependencies {
+		depNames = append(depNames, n)
+	}
+	sort.Strings(depNames)
+	for _, dn := range depNames {
+		depProj := proj.Dependencies[dn]
+		depKey := depProj.PackageName
+		if depKey == "" {
+			depKey = dn
+		}
+		depCP := checkProject(depProj, depKey, cache)
+		cp.Deps[dn] = depCP
+		cp.Diags = append(cp.Diags, depCP.Diags...)
+	}
+
+	// Pass 1: Register local contracts, structs, enums, and units.
 	for name, c := range proj.Contracts {
 		cp.Contracts[name] = c
+		cp.ContractDefPkg[name] = pkgKey
+		cp.ContractDeclOwner[name] = cp
 		if strings.TrimSpace(c.Summary) == "" {
 			cp.addDiag("E0601", c.Span, fmt.Sprintf("contract %q is missing required `summary \"...\"`", name))
 		}
@@ -109,6 +162,16 @@ func Check(proj *ast.Project) (*CheckedProject, []Diagnostic) {
 			}
 			if _, isLoan := cf.ReturnType.(*ast.LoanType); isLoan {
 				cp.addDiag("E0597", cf.Span, fmt.Sprintf("contract fn %s::%s cannot return a `view`/`mut` loan", name, cf.Name))
+			}
+		}
+		// Mark contracts inside a foreign library that have no local Ube unit implementing them.
+		if proj.IsForeign && !hasLocalUnitImplementing(proj, name) {
+			fkey := qualifyKey(pkgKey, name)
+			cp.ForeignContracts[fkey] = ast.ForeignContractInfo{
+				PkgKey:   pkgKey,
+				Contract: name,
+				Config:   proj.Manifest.Foreign,
+				RootDir:  proj.RootDir,
 			}
 		}
 	}
@@ -133,7 +196,70 @@ func Check(proj *ast.Project) (*CheckedProject, []Diagnostic) {
 		}
 	}
 
-	// Pass 2: Validate contract require/ensure clauses (with `result` bound in ensure).
+	// Pass 1.5: Validate world `use` and `export` clauses, and bring ONLY exported
+	// contracts (plus their public structs/enums) into the contract resolution surface.
+	privateContracts := make(map[string]string) // contractName -> alias
+	if proj.World != nil {
+		w := proj.World
+		for _, exp := range w.Exports {
+			if exp.Kind == "contract" {
+				if _, ok := proj.Contracts[exp.Name]; !ok {
+					cp.addDiag("E0603", exp.Span, fmt.Sprintf("export references unknown contract %q", exp.Name))
+				}
+			} else if exp.Kind == "unit" {
+				if _, ok := proj.Units[exp.Name]; !ok {
+					cp.addDiag("E0603", exp.Span, fmt.Sprintf("export references unknown unit %q", exp.Name))
+				}
+			}
+		}
+		for _, u := range w.Uses {
+			depCP, ok := cp.Deps[u.Package]
+			if !ok {
+				cp.addDiag("E0603", u.Span, fmt.Sprintf("world uses unknown dependency %q (declare it under [dependencies] in ube.toml)", u.Package))
+				continue
+			}
+			if prev, dup := cp.UseAliases[u.Alias]; dup {
+				cp.addDiag("E0603", u.Span, fmt.Sprintf("duplicate world alias %q (already bound to %q)", u.Alias, prev))
+				continue
+			}
+			cp.UseAliases[u.Alias] = u.Package
+
+			// Expose ONLY exported contracts (never internal/private contracts).
+			ecNames := make([]string, 0, len(depCP.Project.Contracts))
+			for cn := range depCP.Project.Contracts {
+				ecNames = append(ecNames, cn)
+			}
+			sort.Strings(ecNames)
+			for _, cn := range ecNames {
+				if !depCP.Project.ExportedContracts[cn] {
+					privateContracts[cn] = u.Alias
+					continue
+				}
+				c := depCP.Project.Contracts[cn]
+				if _, exists := cp.Contracts[cn]; !exists {
+					cp.Contracts[cn] = c
+					cp.ContractDefPkg[cn] = depCP.PkgKey
+					cp.ContractDeclOwner[cn] = depCP
+					for _, s := range c.Structs {
+						cp.Structs[s.Name] = s
+					}
+					for _, e := range c.Enums {
+						cp.Enums[e.Name] = e
+					}
+					for _, cf := range c.Fns {
+						cp.ContractFns[cn+"."+cf.Name] = cf
+					}
+				}
+				fkey := qualifyKey(depCP.PkgKey, cn)
+				if fi, isForeign := depCP.ForeignContracts[fkey]; isForeign {
+					fi.Alias = u.Alias
+					cp.ForeignContracts[fkey] = fi
+				}
+			}
+		}
+	}
+
+	// Pass 2: Validate local contract require/ensure clauses (with `result` bound in ensure).
 	for _, c := range proj.Contracts {
 		for _, cf := range c.Fns {
 			scope := make(map[string]*varState)
@@ -170,22 +296,83 @@ func Check(proj *ast.Project) (*CheckedProject, []Diagnostic) {
 				continue
 			}
 			if _, cok := cp.Contracts[b.ContractName]; !cok {
-				cp.addDiag("E0603", b.Span, fmt.Sprintf("world binding for %q references unknown contract %q", b.UnitName, b.ContractName))
+				if alias, isPriv := privateContracts[b.ContractName]; isPriv {
+					cp.addDiag("E0603", b.Span, fmt.Sprintf("contract %q is private to package %q (add 'export contract %s' to its world.ube)", b.ContractName, alias, b.ContractName))
+				} else {
+					cp.addDiag("E0603", b.Span, fmt.Sprintf("world binding for %q references unknown contract %q", b.UnitName, b.ContractName))
+				}
 				continue
 			}
 			if u.Implements != b.ContractName {
 				cp.addDiag("E0603", b.Span, fmt.Sprintf("unit %q implements %q, not %q", u.Name, u.Implements, b.ContractName))
 			}
 			cp.UnitOfContract[b.ContractName] = b.UnitName
-			needMap := make(map[string]string)
+			needMap := make(map[string]BindingTarget)
 			for _, n := range b.Needs {
-				needMap[n.Contract] = n.TargetUnit
-				tu, ok := proj.Units[n.TargetUnit]
-				if !ok {
+				if n.TargetPackage == "" {
+					// Local unit binding (or local foreign contract binding)
+					tu, ok := proj.Units[n.TargetUnit]
+					if ok {
+						if tu.Implements != n.Contract {
+							cp.addDiag("E0603", n.Span, fmt.Sprintf("unit %q implements %q, cannot satisfy %s", tu.Name, tu.Implements, n.Contract))
+							continue
+						}
+						bt := BindingTarget{PkgKey: pkgKey, UnitName: tu.Name, Contract: n.Contract}
+						needMap[n.Contract] = bt
+						cp.UnitBindingKeys[b.UnitName+"."+n.Contract] = bt
+						continue
+					}
+					if _, isForeign := cp.ForeignContracts[qualifyKey(pkgKey, n.TargetUnit)]; isForeign && n.TargetUnit == n.Contract {
+						bt := BindingTarget{PkgKey: pkgKey, Contract: n.Contract, IsForeign: true}
+						needMap[n.Contract] = bt
+						cp.UnitBindingKeys[b.UnitName+"."+n.Contract] = bt
+						continue
+					}
 					cp.addDiag("E0603", n.Span, fmt.Sprintf("need binding %s:%s references unknown unit %q", n.Contract, n.TargetUnit, n.TargetUnit))
-				} else if tu.Implements != n.Contract {
-					cp.addDiag("E0603", n.Span, fmt.Sprintf("unit %q implements %q, cannot satisfy %s", tu.Name, tu.Implements, n.Contract))
+					continue
 				}
+
+				// Qualified dependency binding: `Contract: alias::Target`
+				depName, hasAlias := cp.UseAliases[n.TargetPackage]
+				if !hasAlias {
+					cp.addDiag("E0603", n.Span, fmt.Sprintf("need binding %s:%s::%s references unknown world alias %q (add 'use %s' in world.ube)", n.Contract, n.TargetPackage, n.TargetUnit, n.TargetPackage, n.TargetPackage))
+					continue
+				}
+				depCP := cp.Deps[depName]
+				if tu, isUnit := depCP.Project.Units[n.TargetUnit]; isUnit {
+					if !depCP.Project.ExportedUnits[n.TargetUnit] {
+						cp.addDiag("E0603", n.Span, fmt.Sprintf("unit %q is private to package %q (add 'export unit %s' to its world.ube)", n.TargetUnit, n.TargetPackage, n.TargetUnit))
+						continue
+					}
+					if tu.Implements != n.Contract {
+						cp.addDiag("E0603", n.Span, fmt.Sprintf("unit %s::%s implements %q, cannot satisfy %s", n.TargetPackage, tu.Name, tu.Implements, n.Contract))
+						continue
+					}
+					bt := BindingTarget{PkgKey: depCP.PkgKey, Alias: n.TargetPackage, UnitName: tu.Name, Contract: n.Contract}
+					needMap[n.Contract] = bt
+					cp.UnitBindingKeys[b.UnitName+"."+n.Contract] = bt
+					continue
+				}
+				if _, isContract := depCP.Project.Contracts[n.TargetUnit]; isContract {
+					if !depCP.Project.ExportedContracts[n.TargetUnit] {
+						cp.addDiag("E0603", n.Span, fmt.Sprintf("contract %q is private to package %q (add 'export contract %s' to its world.ube)", n.TargetUnit, n.TargetPackage, n.TargetUnit))
+						continue
+					}
+					fkey := qualifyKey(depCP.PkgKey, n.TargetUnit)
+					if _, isForeign := depCP.ForeignContracts[fkey]; isForeign {
+						if n.TargetUnit != n.Contract {
+							cp.addDiag("E0603", n.Span, fmt.Sprintf("foreign contract %s::%s cannot satisfy %s", n.TargetPackage, n.TargetUnit, n.Contract))
+							continue
+						}
+						bt := BindingTarget{PkgKey: depCP.PkgKey, Alias: n.TargetPackage, Contract: n.Contract, IsForeign: true}
+						needMap[n.Contract] = bt
+						cp.UnitBindingKeys[b.UnitName+"."+n.Contract] = bt
+						continue
+					}
+					cp.addDiag("E0603", n.Span, fmt.Sprintf("%s::%s is a contract with no foreign backend adapter; bind an exported unit implementing it", n.TargetPackage, n.TargetUnit))
+					continue
+				}
+				cp.addDiag("E0603", n.Span, fmt.Sprintf("need binding %s:%s::%s not found in package %q", n.Contract, n.TargetPackage, n.TargetUnit, n.TargetPackage))
 			}
 			for _, req := range u.Requires {
 				if _, ok := needMap[req]; !ok {
@@ -221,14 +408,22 @@ func Check(proj *ast.Project) (*CheckedProject, []Diagnostic) {
 		if u.Implements != "" {
 			c, ok := cp.Contracts[u.Implements]
 			if !ok {
-				cp.addDiag("E0602", u.Span, fmt.Sprintf("unit %q implements unknown contract %q", u.Name, u.Implements))
+				if alias, isPriv := privateContracts[u.Implements]; isPriv {
+					cp.addDiag("E0602", u.Span, fmt.Sprintf("unit %q implements private contract %q from package %q", u.Name, u.Implements, alias))
+				} else {
+					cp.addDiag("E0602", u.Span, fmt.Sprintf("unit %q implements unknown contract %q", u.Name, u.Implements))
+				}
 			} else {
 				cp.checkUnitImplementsContract(u, uprog, c)
 			}
 		}
 		for _, req := range u.Requires {
 			if _, ok := cp.Contracts[req]; !ok {
-				cp.addDiag("E0602", u.Span, fmt.Sprintf("unit %q requires unknown contract %q", u.Name, req))
+				if alias, isPriv := privateContracts[req]; isPriv {
+					cp.addDiag("E0602", u.Span, fmt.Sprintf("unit %q requires private contract %q from package %q (add 'export contract %s' to its world.ube)", u.Name, req, alias, req))
+				} else {
+					cp.addDiag("E0602", u.Span, fmt.Sprintf("unit %q requires unknown contract %q", u.Name, req))
+				}
 			}
 		}
 		for _, fn := range uprog.Fns {
@@ -239,7 +434,23 @@ func Check(proj *ast.Project) (*CheckedProject, []Diagnostic) {
 		}
 	}
 
-	return cp, cp.Diags
+	return cp
+}
+
+func hasLocalUnitImplementing(proj *ast.Project, contractName string) bool {
+	for _, u := range proj.Units {
+		if u.Implements == contractName {
+			return true
+		}
+	}
+	return false
+}
+
+func qualifyKey(pkgKey, name string) string {
+	if pkgKey == "" {
+		return name
+	}
+	return pkgKey + "::" + name
 }
 
 func (cp *CheckedProject) addDiag(code string, sp ast.Span, msg string) {

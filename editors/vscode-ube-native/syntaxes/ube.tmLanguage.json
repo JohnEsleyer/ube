@@ -68,7 +68,7 @@
     },
     "keywords": {
       "patterns": [
-        { "name": "keyword.declaration.ube", "match": "\\b(world|contract|unit|implements|requires|needs|struct|enum|fn|let|verify)\\b" },
+        { "name": "keyword.declaration.ube", "match": "\\b(world|contract|unit|implements|requires|needs|use|export|struct|enum|fn|let|verify)\\b" },
         { "name": "keyword.control.flow.ube", "match": "\\b(entry|step|next|branch|route|repeat|again|finish|call|done|fail|if|else|or_else|assert)\\b" },
         { "name": "keyword.other.narrative.ube", "match": "\\b(summary|intent|tags|uses|pure|require|ensure)\\b" },
         { "name": "storage.modifier.ube", "match": "\\b(mut|view|move|as)\\b" },

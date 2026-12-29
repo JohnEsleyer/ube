@@ -1,0 +1,3574 @@
+<patch>
+  <!-- 1. Extend AST with world use/export, manifest, and foreign adapter metadata -->
+  <replace path="pkg/ast/ast.go">
+    <search>
+// Project represents a loaded Ube 0.0.1-alpha project anchored by a world file.
+type Project struct {
+	RootDir          string
+	WorldFile        string
+	World            *WorldDecl
+	Contracts        map[string]*ContractDecl
+	Units            map[string]*UnitDecl
+	Programs         []*Program
+	ContractPrograms map[string]*Program
+	UnitPrograms     map[string]*Program
+}
+    </search>
+    <with>
+// Project represents a loaded Ube 0.0.1-alpha project (app or library).
+type Project struct {
+	RootDir           string
+	WorldFile         string
+	World             *WorldDecl
+	Contracts         map[string]*ContractDecl
+	Units             map[string]*UnitDecl
+	Programs          []*Program
+	ContractPrograms  map[string]*Program
+	UnitPrograms      map[string]*Program
+	Manifest          *PackageManifest
+	PackageName       string
+	Dependencies      map[string]*Project // keyed by manifest dependency name
+	IsLibrary         bool
+	IsForeign         bool
+	ExportedContracts map[string]bool
+	ExportedUnits     map[string]bool
+}
+
+// PackageManifest represents a parsed ube.toml package manifest.
+type PackageManifest struct {
+	Name         string
+	Version      string
+	Dependencies map[string]DependencySpec
+	Foreign      ForeignConfig
+}
+
+// DependencySpec describes a single entry under [dependencies] in ube.toml.
+type DependencySpec struct {
+	Name    string
+	Path    string
+	Version string
+	Source  string
+}
+
+// ForeignConfig declares target-specific backend adapters for a capability/foreign library.
+type ForeignConfig struct {
+	NativeC NativeCShim
+	Rust    RustShim
+	WIT     WitShim
+}
+
+func (f ForeignConfig) HasAny() bool {
+	return len(f.NativeC.Sources) > 0 || f.NativeC.Header != "" ||
+		f.Rust.Crate != "" || f.Rust.Path != "" || f.Rust.Module != "" ||
+		f.WIT.Package != "" || f.WIT.Import
+}
+
+// NativeCShim configures C11 shim compilation/linking for the nativec backend.
+type NativeCShim struct {
+	Sources []string
+	CFlags  []string
+	LDFlags []string
+	Header  string
+}
+
+// RustShim configures Rust crate/module delegation for the rustgen backend.
+type RustShim struct {
+	Crate  string
+	Path   string
+	Module string
+}
+
+// WitShim configures WASI Preview 2 import generation for the witgen backend.
+type WitShim struct {
+	Package string
+	Import  bool
+}
+
+// ForeignContractInfo tracks a contract backed by a target-specific foreign adapter.
+type ForeignContractInfo struct {
+	PkgKey   string // dependency package key ("" for root)
+	Alias    string // world alias ("" for root)
+	Contract string
+	Config   ForeignConfig
+	RootDir  string
+}
+    </with>
+  </replace>
+
+  <replace path="pkg/ast/ast.go">
+    <search>
+// WorldDecl wires sealed units together solely through their contract walls.
+type WorldDecl struct {
+	Name          string
+	Summary       string
+	Tags          []string
+	Bindings      []WorldBinding
+	EntryContract string
+	EntryFn       string
+	Span          Span
+}
+
+func (*WorldDecl) declNode()       {}
+func (d *WorldDecl) GetSpan() Span { return d.Span }
+
+type WorldBinding struct {
+	UnitName     string
+	ContractName string
+	Needs        []NeedBinding
+	Span         Span
+}
+
+type NeedBinding struct {
+	Contract   string
+	TargetUnit string
+	Span       Span
+}
+    </search>
+    <with>
+// WorldDecl wires sealed units together solely through their contract walls.
+type WorldDecl struct {
+	Name          string
+	Summary       string
+	Tags          []string
+	Uses          []WorldUse
+	Exports       []WorldExport
+	Bindings      []WorldBinding
+	EntryContract string
+	EntryFn       string
+	Span          Span
+}
+
+func (*WorldDecl) declNode()       {}
+func (d *WorldDecl) GetSpan() Span { return d.Span }
+
+// WorldUse pulls an external library package into the world file (never into units).
+type WorldUse struct {
+	Package string
+	Alias   string
+	Span    Span
+}
+
+// WorldExport exposes a contract or unit across a library's public wall.
+type WorldExport struct {
+	Kind string // "contract" or "unit"
+	Name string
+	Span Span
+}
+
+type WorldBinding struct {
+	UnitName     string
+	ContractName string
+	Needs        []NeedBinding
+	Span         Span
+}
+
+type NeedBinding struct {
+	Contract      string
+	TargetPackage string // optional alias from `pkg::Unit`
+	TargetUnit    string
+	Span          Span
+}
+    </with>
+  </replace>
+
+  <!-- 2. Zero-dependency ube.toml manifest parser -->
+  <file path="pkg/manifest/manifest.go">
+package manifest
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/ube-lang/ube-native/pkg/ast"
+)
+
+const FileName = "ube.toml"
+
+// Load reads and parses ube.toml from dir. If ube.toml does not exist, returns (nil, nil).
+func Load(dir string) (*ast.PackageManifest, error) {
+	p := filepath.Join(dir, FileName)
+	data, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return Parse(p, string(data))
+}
+
+// Parse parses a subset of TOML sufficient for ube.toml manifests.
+func Parse(file, src string) (*ast.PackageManifest, error) {
+	m := &ast.PackageManifest{
+		Dependencies: make(map[string]ast.DependencySpec),
+	}
+	section := ""
+	lines := strings.Split(src, "\n")
+
+	for idx, rawLine := range lines {
+		lineNo := idx + 1
+		line := strings.TrimSpace(stripComment(rawLine))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = strings.TrimSpace(line[1 : len(line)-1])
+			if strings.HasPrefix(section, "dependencies.") {
+				depName := strings.TrimSpace(strings.TrimPrefix(section, "dependencies."))
+				if depName == "" {
+					return nil, fmt.Errorf("%s:%d: empty dependency name in section header", file, lineNo)
+				}
+				if _, ok := m.Dependencies[depName]; !ok {
+					m.Dependencies[depName] = ast.DependencySpec{Name: depName}
+				}
+			}
+			continue
+		}
+
+		eq := strings.IndexByte(line, '=')
+		if eq < 0 {
+			return nil, fmt.Errorf("%s:%d: expected key = value, got %q", file, lineNo, line)
+		}
+		key := strings.TrimSpace(line[:eq])
+		val := strings.TrimSpace(line[eq+1:])
+		if key == "" {
+			return nil, fmt.Errorf("%s:%d: empty key", file, lineNo)
+		}
+
+		switch {
+		case section == "package":
+			s, err := parseString(val)
+			if err != nil {
+				return nil, fmt.Errorf("%s:%d: %v", file, lineNo, err)
+			}
+			switch key {
+			case "name":
+				m.Name = s
+			case "version":
+				m.Version = s
+			default:
+				return nil, fmt.Errorf("%s:%d: unknown [package] key %q", file, lineNo, key)
+			}
+
+		case section == "dependencies":
+			spec, err := parseDepSpec(key, val)
+			if err != nil {
+				return nil, fmt.Errorf("%s:%d: dependency %q: %v", file, lineNo, key, err)
+			}
+			m.Dependencies[key] = spec
+
+		case strings.HasPrefix(section, "dependencies."):
+			depName := strings.TrimSpace(strings.TrimPrefix(section, "dependencies."))
+			spec := m.Dependencies[depName]
+			spec.Name = depName
+			s, err := parseString(val)
+			if err != nil {
+				return nil, fmt.Errorf("%s:%d: %v", file, lineNo, err)
+			}
+			switch key {
+			case "path":
+				spec.Path = s
+			case "version":
+				spec.Version = s
+			case "source":
+				spec.Source = s
+			default:
+				return nil, fmt.Errorf("%s:%d: unknown dependency key %q", file, lineNo, key)
+			}
+			m.Dependencies[depName] = spec
+
+		case section == "foreign.nativec":
+			switch key {
+			case "sources":
+				arr, err := parseStringArray(val)
+				if err != nil {
+					return nil, fmt.Errorf("%s:%d: %v", file, lineNo, err)
+				}
+				m.Foreign.NativeC.Sources = arr
+			case "cflags":
+				arr, err := parseStringArray(val)
+				if err != nil {
+					return nil, fmt.Errorf("%s:%d: %v", file, lineNo, err)
+				}
+				m.Foreign.NativeC.CFlags = arr
+			case "ldflags":
+				arr, err := parseStringArray(val)
+				if err != nil {
+					return nil, fmt.Errorf("%s:%d: %v", file, lineNo, err)
+				}
+				m.Foreign.NativeC.LDFlags = arr
+			case "header":
+				s, err := parseString(val)
+				if err != nil {
+					return nil, fmt.Errorf("%s:%d: %v", file, lineNo, err)
+				}
+				m.Foreign.NativeC.Header = s
+			default:
+				return nil, fmt.Errorf("%s:%d: unknown [foreign.nativec] key %q", file, lineNo, key)
+			}
+
+		case section == "foreign.rustgen":
+			s, err := parseString(val)
+			if err != nil {
+				return nil, fmt.Errorf("%s:%d: %v", file, lineNo, err)
+			}
+			switch key {
+			case "crate":
+				m.Foreign.Rust.Crate = s
+			case "path":
+				m.Foreign.Rust.Path = s
+			case "module":
+				m.Foreign.Rust.Module = s
+			default:
+				return nil, fmt.Errorf("%s:%d: unknown [foreign.rustgen] key %q", file, lineNo, key)
+			}
+
+		case section == "foreign.witgen":
+			switch key {
+			case "package":
+				s, err := parseString(val)
+				if err != nil {
+					return nil, fmt.Errorf("%s:%d: %v", file, lineNo, err)
+				}
+				m.Foreign.WIT.Package = s
+			case "import":
+				b, err := strconv.ParseBool(val)
+				if err != nil {
+					return nil, fmt.Errorf("%s:%d: expected bool for 'import', got %q", file, lineNo, val)
+				}
+				m.Foreign.WIT.Import = b
+			default:
+				return nil, fmt.Errorf("%s:%d: unknown [foreign.witgen] key %q", file, lineNo, key)
+			}
+
+		case section == "":
+			return nil, fmt.Errorf("%s:%d: key %q must be inside a [section]", file, lineNo, key)
+
+		default:
+			return nil, fmt.Errorf("%s:%d: unknown section [%s]", file, lineNo, section)
+		}
+	}
+
+	return m, nil
+}
+
+func stripComment(s string) string {
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && inStr {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inStr = !inStr
+			continue
+		}
+		if c == '#' && !inStr {
+			return s[:i]
+		}
+	}
+	return s
+}
+
+func parseString(val string) (string, error) {
+	val = strings.TrimSpace(val)
+	if len(val) < 2 || val[0] != '"' || val[len(val)-1] != '"' {
+		return "", fmt.Errorf("expected quoted string, got %q", val)
+	}
+	s, err := strconv.Unquote(val)
+	if err != nil {
+		return "", fmt.Errorf("invalid string literal %q: %v", val, err)
+	}
+	return s, nil
+}
+
+func parseStringArray(val string) ([]string, error) {
+	val = strings.TrimSpace(val)
+	if !strings.HasPrefix(val, "[") || !strings.HasSuffix(val, "]") {
+		return nil, fmt.Errorf("expected string array [...], got %q", val)
+	}
+	inner := strings.TrimSpace(val[1 : len(val)-1])
+	if inner == "" {
+		return nil, nil
+	}
+	parts := splitTopLevel(inner, ',')
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		s, err := parseString(p)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+func parseDepSpec(name, val string) (ast.DependencySpec, error) {
+	spec := ast.DependencySpec{Name: name}
+	val = strings.TrimSpace(val)
+	if strings.HasPrefix(val, "\"") {
+		ver, err := parseString(val)
+		if err != nil {
+			return spec, err
+		}
+		spec.Version = ver
+		return spec, nil
+	}
+	if !strings.HasPrefix(val, "{") || !strings.HasSuffix(val, "}") {
+		return spec, fmt.Errorf("expected inline table { ... } or version string, got %q", val)
+	}
+	inner := strings.TrimSpace(val[1 : len(val)-1])
+	if inner == "" {
+		return spec, fmt.Errorf("empty dependency specification")
+	}
+	for _, pair := range splitTopLevel(inner, ',') {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		eq := strings.IndexByte(pair, '=')
+		if eq < 0 {
+			return spec, fmt.Errorf("expected key = value in inline table, got %q", pair)
+		}
+		k := strings.TrimSpace(pair[:eq])
+		v := strings.TrimSpace(pair[eq+1:])
+		s, err := parseString(v)
+		if err != nil {
+			return spec, err
+		}
+		switch k {
+		case "path":
+			spec.Path = s
+		case "version":
+			spec.Version = s
+		case "source":
+			spec.Source = s
+		default:
+			return spec, fmt.Errorf("unknown dependency attribute %q", k)
+		}
+	}
+	return spec, nil
+}
+
+func splitTopLevel(s string, sep byte) []string {
+	var parts []string
+	start := 0
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && inStr {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inStr = !inStr
+			continue
+		}
+		if c == sep && !inStr {
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+  </file>
+
+  <!-- 3. Lexer: add `use` and `export` keywords -->
+  <replace path="pkg/lexer/lexer.go">
+    <search>
+	TokImplements
+	TokRequires
+	TokNeeds
+	TokEntry
+    </search>
+    <with>
+	TokImplements
+	TokRequires
+	TokNeeds
+	TokUse
+	TokExport
+	TokEntry
+    </with>
+  </replace>
+
+  <replace path="pkg/lexer/lexer.go">
+    <search>
+	"implements": TokImplements,
+	"requires":   TokRequires,
+	"needs":      TokNeeds,
+	"entry":      TokEntry,
+    </search>
+    <with>
+	"implements": TokImplements,
+	"requires":   TokRequires,
+	"needs":      TokNeeds,
+	"use":        TokUse,
+	"export":     TokExport,
+	"entry":      TokEntry,
+    </with>
+  </replace>
+
+  <!-- 4. Parser: parse `use pkg [as alias]`, `export contract|unit Name`, and qualified `needs` -->
+  <replace path="pkg/parser/parser.go">
+    <search>
+		default:
+			if tok.Kind == lexer.TokIdent && (tok.Text == "import" || tok.Text == "package") {
+				return nil, fmt.Errorf("%s: '%s' was removed in Ube 0.0.1-alpha; declare a sealed 'unit', 'contract', or 'world' instead", tok.Span, tok.Text)
+			}
+			return nil, fmt.Errorf("%s: unexpected token %q at top level", tok.Span, tok.Text)
+    </search>
+    <with>
+		case lexer.TokUse:
+			return nil, fmt.Errorf("%s: units stay import-free; declare 'use' inside world.ube instead", tok.Span)
+		case lexer.TokExport:
+			return nil, fmt.Errorf("%s: 'export' is only allowed inside world.ube", tok.Span)
+		default:
+			if tok.Kind == lexer.TokIdent && (tok.Text == "import" || tok.Text == "package") {
+				return nil, fmt.Errorf("%s: '%s' was removed in Ube 0.0.1-alpha; declare a sealed 'unit', 'contract', or 'world' instead", tok.Span, tok.Text)
+			}
+			return nil, fmt.Errorf("%s: unexpected token %q at top level", tok.Span, tok.Text)
+    </with>
+  </replace>
+
+  <replace path="pkg/parser/parser.go">
+    <search>
+		case lexer.TokTags:
+			p.advance()
+			w.Tags = append(w.Tags, p.parseTags()...)
+		case lexer.TokUnit:
+			bTok := p.advance()
+			uName, err := p.expect(lexer.TokIdent, "unit name")
+			if err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(lexer.TokImplements, "'implements'"); err != nil {
+				return nil, err
+			}
+			cName, err := p.expect(lexer.TokIdent, "contract name")
+			if err != nil {
+				return nil, err
+			}
+			b := ast.WorldBinding{
+				UnitName:     uName.Text,
+				ContractName: cName.Text,
+				Span:         bTok.Span,
+			}
+			if p.match(lexer.TokNeeds) {
+				if _, err := p.expect(lexer.TokLBrace, "'{'"); err != nil {
+					return nil, err
+				}
+				for p.peek().Kind != lexer.TokRBrace && p.peek().Kind != lexer.TokEOF {
+					nc, err := p.expect(lexer.TokIdent, "required contract name")
+					if err != nil {
+						return nil, err
+					}
+					if _, err := p.expect(lexer.TokColon, "':'"); err != nil {
+						return nil, err
+					}
+					tu, err := p.expect(lexer.TokIdent, "target unit name")
+					if err != nil {
+						return nil, err
+					}
+					b.Needs = append(b.Needs, ast.NeedBinding{
+						Contract:   nc.Text,
+						TargetUnit: tu.Text,
+						Span:       nc.Span,
+					})
+					if !p.match(lexer.TokComma) {
+						break
+					}
+				}
+				if _, err := p.expect(lexer.TokRBrace, "'}'"); err != nil {
+					return nil, err
+				}
+			}
+			w.Bindings = append(w.Bindings, b)
+    </search>
+    <with>
+		case lexer.TokTags:
+			p.advance()
+			w.Tags = append(w.Tags, p.parseTags()...)
+		case lexer.TokUse:
+			uTok := p.advance()
+			pkg, err := p.expect(lexer.TokIdent, "package name")
+			if err != nil {
+				return nil, err
+			}
+			alias := pkg.Text
+			if p.match(lexer.TokAs) {
+				a, err := p.expect(lexer.TokIdent, "package alias")
+				if err != nil {
+					return nil, err
+				}
+				alias = a.Text
+			}
+			w.Uses = append(w.Uses, ast.WorldUse{
+				Package: pkg.Text,
+				Alias:   alias,
+				Span:    uTok.Span,
+			})
+		case lexer.TokExport:
+			eTok := p.advance()
+			var kind string
+			switch p.peek().Kind {
+			case lexer.TokContract:
+				p.advance()
+				kind = "contract"
+			case lexer.TokUnit:
+				p.advance()
+				kind = "unit"
+			default:
+				t := p.peek()
+				return nil, fmt.Errorf("%s: expected 'contract' or 'unit' after 'export', got %q", t.Span, t.Text)
+			}
+			sym, err := p.expect(lexer.TokIdent, kind+" name")
+			if err != nil {
+				return nil, err
+			}
+			w.Exports = append(w.Exports, ast.WorldExport{
+				Kind: kind,
+				Name: sym.Text,
+				Span: eTok.Span,
+			})
+		case lexer.TokUnit:
+			bTok := p.advance()
+			uName, err := p.expect(lexer.TokIdent, "unit name")
+			if err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(lexer.TokImplements, "'implements'"); err != nil {
+				return nil, err
+			}
+			cName, err := p.expect(lexer.TokIdent, "contract name")
+			if err != nil {
+				return nil, err
+			}
+			b := ast.WorldBinding{
+				UnitName:     uName.Text,
+				ContractName: cName.Text,
+				Span:         bTok.Span,
+			}
+			if p.match(lexer.TokNeeds) {
+				if _, err := p.expect(lexer.TokLBrace, "'{'"); err != nil {
+					return nil, err
+				}
+				for p.peek().Kind != lexer.TokRBrace && p.peek().Kind != lexer.TokEOF {
+					nc, err := p.expect(lexer.TokIdent, "required contract name")
+					if err != nil {
+						return nil, err
+					}
+					if _, err := p.expect(lexer.TokColon, "':'"); err != nil {
+						return nil, err
+					}
+					first, err := p.expect(lexer.TokIdent, "target unit or package name")
+					if err != nil {
+						return nil, err
+					}
+					targetPkg := ""
+					targetUnit := first.Text
+					if p.match(lexer.TokColonColon) {
+						sub, err := p.expect(lexer.TokIdent, "qualified target unit or foreign contract name")
+						if err != nil {
+							return nil, err
+						}
+						targetPkg = first.Text
+						targetUnit = sub.Text
+					}
+					b.Needs = append(b.Needs, ast.NeedBinding{
+						Contract:      nc.Text,
+						TargetPackage: targetPkg,
+						TargetUnit:    targetUnit,
+						Span:          nc.Span,
+					})
+					if !p.match(lexer.TokComma) {
+						break
+					}
+				}
+				if _, err := p.expect(lexer.TokRBrace, "'}'"); err != nil {
+					return nil, err
+				}
+			}
+			w.Bindings = append(w.Bindings, b)
+    </with>
+  </replace>
+
+  <!-- 5. Loader: load ube.toml, resolve path dependencies, detect cycles, compute exports -->
+  <file path="pkg/loader/loader.go">
+package loader
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/ube-lang/ube-native/pkg/ast"
+	"github.com/ube-lang/ube-native/pkg/manifest"
+	"github.com/ube-lang/ube-native/pkg/parser"
+)
+
+// Load discovers and parses all .ube files in a project directory (or the
+// project directory containing the given .ube file), plus any path dependencies
+// declared in ube.toml.
+// Rule: every file declares exactly one world, one contract, or one unit.
+func Load(path string) (*ast.Project, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	root := path
+	if !info.IsDir() {
+		root = filepath.Dir(path)
+	}
+	root = filepath.Clean(root)
+	return loadProject(root, false, make(map[string]bool), make(map[string]*ast.Project))
+}
+
+func canonicalDir(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	return abs
+}
+
+func loadProject(root string, isLibrary bool, visiting map[string]bool, cache map[string]*ast.Project) (*ast.Project, error) {
+	canon := canonicalDir(root)
+	if cached, ok := cache[canon]; ok {
+		return cached, nil
+	}
+	if visiting[canon] {
+		return nil, fmt.Errorf("circular dependency detected involving %s", root)
+	}
+	visiting[canon] = true
+	defer delete(visiting, canon)
+
+	man, err := manifest.Load(root)
+	if err != nil {
+		return nil, err
+	}
+
+	var files []string
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+				if p != root {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		if strings.HasSuffix(p, ".ube") {
+			files = append(files, p)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(files)
+	if len(files) == 0 {
+		return nil, fmt.Errorf("no .ube files found in %s", root)
+	}
+
+	proj := &ast.Project{
+		RootDir:           root,
+		Contracts:         make(map[string]*ast.ContractDecl),
+		Units:             make(map[string]*ast.UnitDecl),
+		ContractPrograms:  make(map[string]*ast.Program),
+		UnitPrograms:      make(map[string]*ast.Program),
+		Manifest:          man,
+		Dependencies:      make(map[string]*ast.Project),
+		IsLibrary:         isLibrary,
+		ExportedContracts: make(map[string]bool),
+		ExportedUnits:     make(map[string]bool),
+	}
+
+	for _, f := range files {
+		src, err := os.ReadFile(f)
+		if err != nil {
+			return nil, err
+		}
+		prog, err := parser.Parse(f, string(src))
+		if err != nil {
+			return nil, err
+		}
+		kinds := 0
+		if prog.World != nil {
+			kinds++
+		}
+		if prog.Contract != nil {
+			kinds++
+		}
+		if prog.Unit != nil {
+			kinds++
+		}
+		if kinds == 0 {
+			return nil, fmt.Errorf("%s: file must declare one 'world', 'contract', or 'unit'", f)
+		}
+		if kinds > 1 {
+			return nil, fmt.Errorf("%s: one file = one sealed logic unit (found multiple world/contract/unit declarations)", f)
+		}
+		proj.Programs = append(proj.Programs, prog)
+		if prog.World != nil {
+			if proj.World != nil {
+				return nil, fmt.Errorf("%s: duplicate world declaration (already defined in %s)", f, proj.WorldFile)
+			}
+			proj.World = prog.World
+			proj.WorldFile = f
+		}
+		if prog.Contract != nil {
+			if _, dup := proj.Contracts[prog.Contract.Name]; dup {
+				return nil, fmt.Errorf("%s: duplicate contract %q", f, prog.Contract.Name)
+			}
+			proj.Contracts[prog.Contract.Name] = prog.Contract
+			proj.ContractPrograms[prog.Contract.Name] = prog
+		}
+		if prog.Unit != nil {
+			if _, dup := proj.Units[prog.Unit.Name]; dup {
+				return nil, fmt.Errorf("%s: duplicate unit %q", f, prog.Unit.Name)
+			}
+			proj.Units[prog.Unit.Name] = prog.Unit
+			proj.UnitPrograms[prog.Unit.Name] = prog
+		}
+	}
+
+	if man != nil && man.Name != "" {
+		proj.PackageName = man.Name
+	} else if proj.World != nil {
+		proj.PackageName = proj.World.Name
+	} else {
+		proj.PackageName = filepath.Base(root)
+	}
+	if man != nil && man.Foreign.HasAny() {
+		proj.IsForeign = true
+	}
+
+	// Determine public export surface.
+	// - If world.ube exists, ONLY explicitly exported contracts/units are public.
+	// - If there is no world.ube (contract-only or foreign contract-only library),
+	//   all contracts in contracts/ are exported publicly.
+	if proj.World != nil {
+		for _, exp := range proj.World.Exports {
+			if exp.Kind == "contract" {
+				proj.ExportedContracts[exp.Name] = true
+			} else if exp.Kind == "unit" {
+				proj.ExportedUnits[exp.Name] = true
+			}
+		}
+	} else {
+		for cn := range proj.Contracts {
+			proj.ExportedContracts[cn] = true
+		}
+	}
+
+	// Resolve dependencies declared in ube.toml.
+	if man != nil {
+		depNames := make([]string, 0, len(man.Dependencies))
+		for n := range man.Dependencies {
+			depNames = append(depNames, n)
+		}
+		sort.Strings(depNames)
+		for _, name := range depNames {
+			spec := man.Dependencies[name]
+			if spec.Path == "" {
+				if spec.Source == "registry" || spec.Version != "" {
+					return nil, fmt.Errorf("%s: dependency %q requests registry source (%s), which is not yet supported; use path = \"...\" in ube.toml", filepath.Join(root, manifest.FileName), name, spec.Version)
+				}
+				return nil, fmt.Errorf("%s: dependency %q must specify path = \"...\"", filepath.Join(root, manifest.FileName), name)
+			}
+			depDir := spec.Path
+			if !filepath.IsAbs(depDir) {
+				depDir = filepath.Join(root, depDir)
+			}
+			depDir = filepath.Clean(depDir)
+			depProj, err := loadProject(depDir, true, visiting, cache)
+			if err != nil {
+				return nil, fmt.Errorf("loading dependency %q (%s): %w", name, depDir, err)
+			}
+			proj.Dependencies[name] = depProj
+		}
+	}
+
+	cache[canon] = proj
+	return proj, nil
+}
+  </file>
+
+  <!-- 6. Typecheck: recursive dependency checking, export/use encapsulation, qualified needs, foreign contracts -->
+  <replace path="pkg/typecheck/typecheck.go">
+    <search>
+// CheckedProject holds resolved contract/unit tables and verified types.
+type CheckedProject struct {
+	Project        *ast.Project
+	Structs        map[string]*ast.StructDecl
+	Enums          map[string]*ast.EnumDecl
+	Contracts      map[string]*ast.ContractDecl
+	ContractFns    map[string]*ast.ContractFnDecl // "Contract.fn"
+	UnitFns        map[string]*ast.FnDecl         // "Unit.fn"
+	UnitOfContract map[string]string              // contract -> wired unit name (from world)
+	UnitBindings   map[string]ast.WorldBinding    // unit -> binding
+	Diags          []Diagnostic
+}
+    </search>
+    <with>
+// BindingTarget records the resolved implementation behind a world `needs` entry.
+type BindingTarget struct {
+	PkgKey    string // "" for root, manifest pkg name for dependency
+	Alias     string // world `use` alias ("" for root)
+	UnitName  string // Ube unit name (empty for foreign contract wrappers)
+	Contract  string // contract name
+	IsForeign bool
+}
+
+// CheckedProject holds resolved contract/unit tables and verified types.
+type CheckedProject struct {
+	Project           *ast.Project
+	PkgKey            string                         // "" for root project, manifest/dir key for dependencies
+	Deps              map[string]*CheckedProject     // dep manifest name -> checked dependency
+	UseAliases        map[string]string              // world alias -> dep manifest name
+	Structs           map[string]*ast.StructDecl
+	Enums             map[string]*ast.EnumDecl
+	Contracts         map[string]*ast.ContractDecl
+	ContractFns       map[string]*ast.ContractFnDecl // "Contract.fn" (local + visible imported)
+	UnitFns           map[string]*ast.FnDecl         // "Unit.fn"
+	UnitOfContract    map[string]string              // contract -> wired unit name (from world)
+	UnitBindings      map[string]ast.WorldBinding    // unit -> binding
+	UnitBindingKeys   map[string]BindingTarget       // "UnitName.ContractName" -> resolved target
+	ContractDefPkg    map[string]string              // contract name -> defining PkgKey
+	ContractDeclOwner map[string]*CheckedProject     // contract name -> defining CheckedProject
+	ForeignContracts  map[string]ast.ForeignContractInfo // "PkgKey::Contract" -> foreign contract info
+	Diags             []Diagnostic
+}
+    </with>
+  </replace>
+
+  <replace path="pkg/typecheck/typecheck.go">
+    <search>
+type flowContext struct {
+	unit           *ast.UnitDecl
+	unitProg       *ast.Program
+	fn             *ast.FnDecl
+	allowedUses    map[string]bool
+	stepIndex      map[string]int
+	stepMap        map[string]*ast.StepDecl
+	reachable      map[string]bool
+	definedInStep  map[string]string // varName -> stepID (for E0705 hints)
+	curStepID      string
+	inRepeat       *ast.RepeatExpr
+	canFailWith    ast.TypeExpr
+	enclosingOkRet ast.TypeExpr
+}
+
+func Check(proj *ast.Project) (*CheckedProject, []Diagnostic) {
+	cp := &CheckedProject{
+		Project:        proj,
+		Structs:        make(map[string]*ast.StructDecl),
+		Enums:          make(map[string]*ast.EnumDecl),
+		Contracts:      make(map[string]*ast.ContractDecl),
+		ContractFns:    make(map[string]*ast.ContractFnDecl),
+		UnitFns:        make(map[string]*ast.FnDecl),
+		UnitOfContract: make(map[string]string),
+		UnitBindings:   make(map[string]ast.WorldBinding),
+	}
+
+	// Pass 1: Register contracts, structs, enums, and units.
+	for name, c := range proj.Contracts {
+		cp.Contracts[name] = c
+		if strings.TrimSpace(c.Summary) == "" {
+			cp.addDiag("E0601", c.Span, fmt.Sprintf("contract %q is missing required `summary \"...\"`", name))
+		}
+		for _, s := range c.Structs {
+			cp.Structs[s.Name] = s
+			cp.checkStructLoans(s)
+		}
+		for _, e := range c.Enums {
+			cp.Enums[e.Name] = e
+		}
+		for _, cf := range c.Fns {
+			cp.ContractFns[name+"."+cf.Name] = cf
+			if strings.TrimSpace(cf.Intent) == "" {
+				cp.addDiag("E0601", cf.Span, fmt.Sprintf("contract fn %s::%s is missing required `intent \"...\"`", name, cf.Name))
+			}
+			if _, isLoan := cf.ReturnType.(*ast.LoanType); isLoan {
+				cp.addDiag("E0597", cf.Span, fmt.Sprintf("contract fn %s::%s cannot return a `view`/`mut` loan", name, cf.Name))
+			}
+		}
+	}
+
+	for _, prog := range proj.Programs {
+		if prog.Unit == nil {
+			continue
+		}
+		u := prog.Unit
+		if strings.TrimSpace(u.Summary) == "" {
+			cp.addDiag("E0601", u.Span, fmt.Sprintf("unit %q is missing required `summary \"...\"`", u.Name))
+		}
+		for _, s := range prog.Structs {
+			cp.Structs[s.Name] = s
+			cp.checkStructLoans(s)
+		}
+		for _, e := range prog.Enums {
+			cp.Enums[e.Name] = e
+		}
+		for _, fn := range prog.Fns {
+			cp.UnitFns[u.Name+"."+fn.Name] = fn
+		}
+	}
+
+	// Pass 2: Validate contract require/ensure clauses (with `result` bound in ensure).
+	for _, c := range proj.Contracts {
+		for _, cf := range c.Fns {
+			scope := make(map[string]*varState)
+			for _, p := range cf.Params {
+				scope[p.Name] = &varState{name: p.Name, typ: p.Type, loan: p.Loan}
+			}
+			for _, req := range cf.Requires {
+				cp.checkExprSimple(req.Cond, scope)
+			}
+			ensureScope := make(map[string]*varState, len(scope)+1)
+			for k, v := range scope {
+				ensureScope[k] = v
+			}
+			if cf.ReturnType != nil {
+				ensureScope["result"] = &varState{name: "result", typ: okType(cf.ReturnType)}
+			}
+			for _, ens := range cf.Ensures {
+				cp.checkExprSimple(ens.Cond, ensureScope)
+			}
+		}
+	}
+
+	// Pass 3: Validate world wiring.
+	if proj.World != nil {
+		w := proj.World
+		if strings.TrimSpace(w.Summary) == "" {
+			cp.addDiag("E0601", w.Span, fmt.Sprintf("world %q is missing required `summary \"...\"`", w.Name))
+		}
+		for _, b := range w.Bindings {
+			cp.UnitBindings[b.UnitName] = b
+			u, uok := proj.Units[b.UnitName]
+			if !uok {
+				cp.addDiag("E0603", b.Span, fmt.Sprintf("world references unknown unit %q", b.UnitName))
+				continue
+			}
+			if _, cok := cp.Contracts[b.ContractName]; !cok {
+				cp.addDiag("E0603", b.Span, fmt.Sprintf("world binding for %q references unknown contract %q", b.UnitName, b.ContractName))
+				continue
+			}
+			if u.Implements != b.ContractName {
+				cp.addDiag("E0603", b.Span, fmt.Sprintf("unit %q implements %q, not %q", u.Name, u.Implements, b.ContractName))
+			}
+			cp.UnitOfContract[b.ContractName] = b.UnitName
+			needMap := make(map[string]string)
+			for _, n := range b.Needs {
+				needMap[n.Contract] = n.TargetUnit
+				tu, ok := proj.Units[n.TargetUnit]
+				if !ok {
+					cp.addDiag("E0603", n.Span, fmt.Sprintf("need binding %s:%s references unknown unit %q", n.Contract, n.TargetUnit, n.TargetUnit))
+				} else if tu.Implements != n.Contract {
+					cp.addDiag("E0603", n.Span, fmt.Sprintf("unit %q implements %q, cannot satisfy %s", tu.Name, tu.Implements, n.Contract))
+				}
+			}
+			for _, req := range u.Requires {
+				if _, ok := needMap[req]; !ok {
+					cp.addDiag("E0603", b.Span, fmt.Sprintf("unit %q requires contract %q, missing from world `needs { ... }`", u.Name, req))
+				}
+			}
+		}
+		if w.EntryContract != "" {
+			if _, isUnit := proj.Units[w.EntryContract]; isUnit {
+				if _, ok := cp.UnitFns[w.EntryContract+"."+w.EntryFn]; !ok {
+					cp.addDiag("E0603", w.Span, fmt.Sprintf("world entry %s::%s not found", w.EntryContract, w.EntryFn))
+				}
+			} else if _, isContract := cp.Contracts[w.EntryContract]; isContract {
+				if _, ok := cp.ContractFns[w.EntryContract+"."+w.EntryFn]; !ok {
+					cp.addDiag("E0603", w.Span, fmt.Sprintf("world entry %s::%s not found", w.EntryContract, w.EntryFn))
+				}
+			} else {
+				cp.addDiag("E0603", w.Span, fmt.Sprintf("world entry target %q is neither a unit nor a contract", w.EntryContract))
+			}
+		}
+	}
+
+	// Pass 4: Validate each unit against its contract wall and check typed execution flows.
+	unitNames := make([]string, 0, len(proj.Units))
+	for name := range proj.Units {
+		unitNames = append(unitNames, name)
+	}
+	sort.Strings(unitNames)
+
+	for _, uname := range unitNames {
+		u := proj.Units[uname]
+		uprog := proj.UnitPrograms[uname]
+		if u.Implements != "" {
+			c, ok := cp.Contracts[u.Implements]
+			if !ok {
+				cp.addDiag("E0602", u.Span, fmt.Sprintf("unit %q implements unknown contract %q", u.Name, u.Implements))
+			} else {
+				cp.checkUnitImplementsContract(u, uprog, c)
+			}
+		}
+		for _, req := range u.Requires {
+			if _, ok := cp.Contracts[req]; !ok {
+				cp.addDiag("E0602", u.Span, fmt.Sprintf("unit %q requires unknown contract %q", u.Name, req))
+			}
+		}
+		for _, fn := range uprog.Fns {
+			cp.checkFn(u, uprog, fn)
+		}
+		for _, v := range uprog.Verifies {
+			cp.checkVerify(u, uprog, v)
+		}
+	}
+
+	return cp, cp.Diags
+}
+    </search>
+    <with>
+type flowContext struct {
+	unit           *ast.UnitDecl
+	unitProg       *ast.Program
+	fn             *ast.FnDecl
+	allowedUses    map[string]bool
+	stepIndex      map[string]int
+	stepMap        map[string]*ast.StepDecl
+	reachable      map[string]bool
+	definedInStep  map[string]string // varName -> stepID (for E0705 hints)
+	curStepID      string
+	inRepeat       *ast.RepeatExpr
+	canFailWith    ast.TypeExpr
+	enclosingOkRet ast.TypeExpr
+}
+
+func Check(proj *ast.Project) (*CheckedProject, []Diagnostic) {
+	checked := make(map[*ast.Project]*CheckedProject)
+	cp := checkProject(proj, "", checked)
+	return cp, cp.Diags
+}
+
+func checkProject(proj *ast.Project, pkgKey string, cache map[*ast.Project]*CheckedProject) *CheckedProject {
+	if existing, ok := cache[proj]; ok {
+		return existing
+	}
+
+	cp := &CheckedProject{
+		Project:           proj,
+		PkgKey:            pkgKey,
+		Deps:              make(map[string]*CheckedProject),
+		UseAliases:        make(map[string]string),
+		Structs:           make(map[string]*ast.StructDecl),
+		Enums:             make(map[string]*ast.EnumDecl),
+		Contracts:         make(map[string]*ast.ContractDecl),
+		ContractFns:       make(map[string]*ast.ContractFnDecl),
+		UnitFns:           make(map[string]*ast.FnDecl),
+		UnitOfContract:    make(map[string]string),
+		UnitBindings:      make(map[string]ast.WorldBinding),
+		UnitBindingKeys:   make(map[string]BindingTarget),
+		ContractDefPkg:    make(map[string]string),
+		ContractDeclOwner: make(map[string]*CheckedProject),
+		ForeignContracts:  make(map[string]ast.ForeignContractInfo),
+	}
+	cache[proj] = cp
+
+	// Pass 0: Check dependencies first in their own sealed scopes.
+	depNames := make([]string, 0, len(proj.Dependencies))
+	for n := range proj.Dependencies {
+		depNames = append(depNames, n)
+	}
+	sort.Strings(depNames)
+	for _, dn := range depNames {
+		depProj := proj.Dependencies[dn]
+		depKey := depProj.PackageName
+		if depKey == "" {
+			depKey = dn
+		}
+		depCP := checkProject(depProj, depKey, cache)
+		cp.Deps[dn] = depCP
+		cp.Diags = append(cp.Diags, depCP.Diags...)
+	}
+
+	// Pass 1: Register local contracts, structs, enums, and units.
+	for name, c := range proj.Contracts {
+		cp.Contracts[name] = c
+		cp.ContractDefPkg[name] = pkgKey
+		cp.ContractDeclOwner[name] = cp
+		if strings.TrimSpace(c.Summary) == "" {
+			cp.addDiag("E0601", c.Span, fmt.Sprintf("contract %q is missing required `summary \"...\"`", name))
+		}
+		for _, s := range c.Structs {
+			cp.Structs[s.Name] = s
+			cp.checkStructLoans(s)
+		}
+		for _, e := range c.Enums {
+			cp.Enums[e.Name] = e
+		}
+		for _, cf := range c.Fns {
+			cp.ContractFns[name+"."+cf.Name] = cf
+			if strings.TrimSpace(cf.Intent) == "" {
+				cp.addDiag("E0601", cf.Span, fmt.Sprintf("contract fn %s::%s is missing required `intent \"...\"`", name, cf.Name))
+			}
+			if _, isLoan := cf.ReturnType.(*ast.LoanType); isLoan {
+				cp.addDiag("E0597", cf.Span, fmt.Sprintf("contract fn %s::%s cannot return a `view`/`mut` loan", name, cf.Name))
+			}
+		}
+		// Mark contracts inside a foreign library that have no local Ube unit implementing them.
+		if proj.IsForeign && !hasLocalUnitImplementing(proj, name) {
+			fkey := qualifyKey(pkgKey, name)
+			cp.ForeignContracts[fkey] = ast.ForeignContractInfo{
+				PkgKey:   pkgKey,
+				Contract: name,
+				Config:   proj.Manifest.Foreign,
+				RootDir:  proj.RootDir,
+			}
+		}
+	}
+
+	for _, prog := range proj.Programs {
+		if prog.Unit == nil {
+			continue
+		}
+		u := prog.Unit
+		if strings.TrimSpace(u.Summary) == "" {
+			cp.addDiag("E0601", u.Span, fmt.Sprintf("unit %q is missing required `summary \"...\"`", u.Name))
+		}
+		for _, s := range prog.Structs {
+			cp.Structs[s.Name] = s
+			cp.checkStructLoans(s)
+		}
+		for _, e := range prog.Enums {
+			cp.Enums[e.Name] = e
+		}
+		for _, fn := range prog.Fns {
+			cp.UnitFns[u.Name+"."+fn.Name] = fn
+		}
+	}
+
+	// Pass 1.5: Validate world `use` and `export` clauses, and bring ONLY exported
+	// contracts (plus their public structs/enums) into the contract resolution surface.
+	privateContracts := make(map[string]string) // contractName -> alias
+	if proj.World != nil {
+		w := proj.World
+		for _, exp := range w.Exports {
+			if exp.Kind == "contract" {
+				if _, ok := proj.Contracts[exp.Name]; !ok {
+					cp.addDiag("E0603", exp.Span, fmt.Sprintf("export references unknown contract %q", exp.Name))
+				}
+			} else if exp.Kind == "unit" {
+				if _, ok := proj.Units[exp.Name]; !ok {
+					cp.addDiag("E0603", exp.Span, fmt.Sprintf("export references unknown unit %q", exp.Name))
+				}
+			}
+		}
+		for _, u := range w.Uses {
+			depCP, ok := cp.Deps[u.Package]
+			if !ok {
+				cp.addDiag("E0603", u.Span, fmt.Sprintf("world uses unknown dependency %q (declare it under [dependencies] in ube.toml)", u.Package))
+				continue
+			}
+			if prev, dup := cp.UseAliases[u.Alias]; dup {
+				cp.addDiag("E0603", u.Span, fmt.Sprintf("duplicate world alias %q (already bound to %q)", u.Alias, prev))
+				continue
+			}
+			cp.UseAliases[u.Alias] = u.Package
+
+			// Expose ONLY exported contracts (never internal/private contracts).
+			ecNames := make([]string, 0, len(depCP.Project.Contracts))
+			for cn := range depCP.Project.Contracts {
+				ecNames = append(ecNames, cn)
+			}
+			sort.Strings(ecNames)
+			for _, cn := range ecNames {
+				if !depCP.Project.ExportedContracts[cn] {
+					privateContracts[cn] = u.Alias
+					continue
+				}
+				c := depCP.Project.Contracts[cn]
+				if _, exists := cp.Contracts[cn]; !exists {
+					cp.Contracts[cn] = c
+					cp.ContractDefPkg[cn] = depCP.PkgKey
+					cp.ContractDeclOwner[cn] = depCP
+					for _, s := range c.Structs {
+						cp.Structs[s.Name] = s
+					}
+					for _, e := range c.Enums {
+						cp.Enums[e.Name] = e
+					}
+					for _, cf := range c.Fns {
+						cp.ContractFns[cn+"."+cf.Name] = cf
+					}
+				}
+				fkey := qualifyKey(depCP.PkgKey, cn)
+				if fi, isForeign := depCP.ForeignContracts[fkey]; isForeign {
+					fi.Alias = u.Alias
+					cp.ForeignContracts[fkey] = fi
+				}
+			}
+		}
+	}
+
+	// Pass 2: Validate local contract require/ensure clauses (with `result` bound in ensure).
+	for _, c := range proj.Contracts {
+		for _, cf := range c.Fns {
+			scope := make(map[string]*varState)
+			for _, p := range cf.Params {
+				scope[p.Name] = &varState{name: p.Name, typ: p.Type, loan: p.Loan}
+			}
+			for _, req := range cf.Requires {
+				cp.checkExprSimple(req.Cond, scope)
+			}
+			ensureScope := make(map[string]*varState, len(scope)+1)
+			for k, v := range scope {
+				ensureScope[k] = v
+			}
+			if cf.ReturnType != nil {
+				ensureScope["result"] = &varState{name: "result", typ: okType(cf.ReturnType)}
+			}
+			for _, ens := range cf.Ensures {
+				cp.checkExprSimple(ens.Cond, ensureScope)
+			}
+		}
+	}
+
+	// Pass 3: Validate world wiring.
+	if proj.World != nil {
+		w := proj.World
+		if strings.TrimSpace(w.Summary) == "" {
+			cp.addDiag("E0601", w.Span, fmt.Sprintf("world %q is missing required `summary \"...\"`", w.Name))
+		}
+		for _, b := range w.Bindings {
+			cp.UnitBindings[b.UnitName] = b
+			u, uok := proj.Units[b.UnitName]
+			if !uok {
+				cp.addDiag("E0603", b.Span, fmt.Sprintf("world references unknown unit %q", b.UnitName))
+				continue
+			}
+			if _, cok := cp.Contracts[b.ContractName]; !cok {
+				if alias, isPriv := privateContracts[b.ContractName]; isPriv {
+					cp.addDiag("E0603", b.Span, fmt.Sprintf("contract %q is private to package %q (add 'export contract %s' to its world.ube)", b.ContractName, alias, b.ContractName))
+				} else {
+					cp.addDiag("E0603", b.Span, fmt.Sprintf("world binding for %q references unknown contract %q", b.UnitName, b.ContractName))
+				}
+				continue
+			}
+			if u.Implements != b.ContractName {
+				cp.addDiag("E0603", b.Span, fmt.Sprintf("unit %q implements %q, not %q", u.Name, u.Implements, b.ContractName))
+			}
+			cp.UnitOfContract[b.ContractName] = b.UnitName
+			needMap := make(map[string]BindingTarget)
+			for _, n := range b.Needs {
+				if n.TargetPackage == "" {
+					// Local unit binding (or local foreign contract binding)
+					tu, ok := proj.Units[n.TargetUnit]
+					if ok {
+						if tu.Implements != n.Contract {
+							cp.addDiag("E0603", n.Span, fmt.Sprintf("unit %q implements %q, cannot satisfy %s", tu.Name, tu.Implements, n.Contract))
+							continue
+						}
+						bt := BindingTarget{PkgKey: pkgKey, UnitName: tu.Name, Contract: n.Contract}
+						needMap[n.Contract] = bt
+						cp.UnitBindingKeys[b.UnitName+"."+n.Contract] = bt
+						continue
+					}
+					if _, isForeign := cp.ForeignContracts[qualifyKey(pkgKey, n.TargetUnit)]; isForeign && n.TargetUnit == n.Contract {
+						bt := BindingTarget{PkgKey: pkgKey, Contract: n.Contract, IsForeign: true}
+						needMap[n.Contract] = bt
+						cp.UnitBindingKeys[b.UnitName+"."+n.Contract] = bt
+						continue
+					}
+					cp.addDiag("E0603", n.Span, fmt.Sprintf("need binding %s:%s references unknown unit %q", n.Contract, n.TargetUnit, n.TargetUnit))
+					continue
+				}
+
+				// Qualified dependency binding: `Contract: alias::Target`
+				depName, hasAlias := cp.UseAliases[n.TargetPackage]
+				if !hasAlias {
+					cp.addDiag("E0603", n.Span, fmt.Sprintf("need binding %s:%s::%s references unknown world alias %q (add 'use %s' in world.ube)", n.Contract, n.TargetPackage, n.TargetUnit, n.TargetPackage, n.TargetPackage))
+					continue
+				}
+				depCP := cp.Deps[depName]
+				if tu, isUnit := depCP.Project.Units[n.TargetUnit]; isUnit {
+					if !depCP.Project.ExportedUnits[n.TargetUnit] {
+						cp.addDiag("E0603", n.Span, fmt.Sprintf("unit %q is private to package %q (add 'export unit %s' to its world.ube)", n.TargetUnit, n.TargetPackage, n.TargetUnit))
+						continue
+					}
+					if tu.Implements != n.Contract {
+						cp.addDiag("E0603", n.Span, fmt.Sprintf("unit %s::%s implements %q, cannot satisfy %s", n.TargetPackage, tu.Name, tu.Implements, n.Contract))
+						continue
+					}
+					bt := BindingTarget{PkgKey: depCP.PkgKey, Alias: n.TargetPackage, UnitName: tu.Name, Contract: n.Contract}
+					needMap[n.Contract] = bt
+					cp.UnitBindingKeys[b.UnitName+"."+n.Contract] = bt
+					continue
+				}
+				if _, isContract := depCP.Project.Contracts[n.TargetUnit]; isContract {
+					if !depCP.Project.ExportedContracts[n.TargetUnit] {
+						cp.addDiag("E0603", n.Span, fmt.Sprintf("contract %q is private to package %q (add 'export contract %s' to its world.ube)", n.TargetUnit, n.TargetPackage, n.TargetUnit))
+						continue
+					}
+					fkey := qualifyKey(depCP.PkgKey, n.TargetUnit)
+					if _, isForeign := depCP.ForeignContracts[fkey]; isForeign {
+						if n.TargetUnit != n.Contract {
+							cp.addDiag("E0603", n.Span, fmt.Sprintf("foreign contract %s::%s cannot satisfy %s", n.TargetPackage, n.TargetUnit, n.Contract))
+							continue
+						}
+						bt := BindingTarget{PkgKey: depCP.PkgKey, Alias: n.TargetPackage, Contract: n.Contract, IsForeign: true}
+						needMap[n.Contract] = bt
+						cp.UnitBindingKeys[b.UnitName+"."+n.Contract] = bt
+						continue
+					}
+					cp.addDiag("E0603", n.Span, fmt.Sprintf("%s::%s is a contract with no foreign backend adapter; bind an exported unit implementing it", n.TargetPackage, n.TargetUnit))
+					continue
+				}
+				cp.addDiag("E0603", n.Span, fmt.Sprintf("need binding %s:%s::%s not found in package %q", n.Contract, n.TargetPackage, n.TargetUnit, n.TargetPackage))
+			}
+			for _, req := range u.Requires {
+				if _, ok := needMap[req]; !ok {
+					cp.addDiag("E0603", b.Span, fmt.Sprintf("unit %q requires contract %q, missing from world `needs { ... }`", u.Name, req))
+				}
+			}
+		}
+		if w.EntryContract != "" {
+			if _, isUnit := proj.Units[w.EntryContract]; isUnit {
+				if _, ok := cp.UnitFns[w.EntryContract+"."+w.EntryFn]; !ok {
+					cp.addDiag("E0603", w.Span, fmt.Sprintf("world entry %s::%s not found", w.EntryContract, w.EntryFn))
+				}
+			} else if _, isContract := cp.Contracts[w.EntryContract]; isContract {
+				if _, ok := cp.ContractFns[w.EntryContract+"."+w.EntryFn]; !ok {
+					cp.addDiag("E0603", w.Span, fmt.Sprintf("world entry %s::%s not found", w.EntryContract, w.EntryFn))
+				}
+			} else {
+				cp.addDiag("E0603", w.Span, fmt.Sprintf("world entry target %q is neither a unit nor a contract", w.EntryContract))
+			}
+		}
+	}
+
+	// Pass 4: Validate each unit against its contract wall and check typed execution flows.
+	unitNames := make([]string, 0, len(proj.Units))
+	for name := range proj.Units {
+		unitNames = append(unitNames, name)
+	}
+	sort.Strings(unitNames)
+
+	for _, uname := range unitNames {
+		u := proj.Units[uname]
+		uprog := proj.UnitPrograms[uname]
+		if u.Implements != "" {
+			c, ok := cp.Contracts[u.Implements]
+			if !ok {
+				if alias, isPriv := privateContracts[u.Implements]; isPriv {
+					cp.addDiag("E0602", u.Span, fmt.Sprintf("unit %q implements private contract %q from package %q", u.Name, u.Implements, alias))
+				} else {
+					cp.addDiag("E0602", u.Span, fmt.Sprintf("unit %q implements unknown contract %q", u.Name, u.Implements))
+				}
+			} else {
+				cp.checkUnitImplementsContract(u, uprog, c)
+			}
+		}
+		for _, req := range u.Requires {
+			if _, ok := cp.Contracts[req]; !ok {
+				if alias, isPriv := privateContracts[req]; isPriv {
+					cp.addDiag("E0602", u.Span, fmt.Sprintf("unit %q requires private contract %q from package %q (add 'export contract %s' to its world.ube)", u.Name, req, alias, req))
+				} else {
+					cp.addDiag("E0602", u.Span, fmt.Sprintf("unit %q requires unknown contract %q", u.Name, req))
+				}
+			}
+		}
+		for _, fn := range uprog.Fns {
+			cp.checkFn(u, uprog, fn)
+		}
+		for _, v := range uprog.Verifies {
+			cp.checkVerify(u, uprog, v)
+		}
+	}
+
+	return cp
+}
+
+func hasLocalUnitImplementing(proj *ast.Project, contractName string) bool {
+	for _, u := range proj.Units {
+		if u.Implements == contractName {
+			return true
+		}
+	}
+	return false
+}
+
+func qualifyKey(pkgKey, name string) string {
+	if pkgKey == "" {
+		return name
+	}
+	return pkgKey + "::" + name
+}
+    </with>
+  </replace>
+
+  <!-- 7. MapIR: expose use/export/package/foreign metadata and hide private dependency symbols -->
+  <replace path="pkg/mapir/mapir.go">
+    <search>
+type WorldInfo struct {
+	Name          string        `json:"name"`
+	Summary       string        `json:"summary"`
+	Tags          []string      `json:"tags,omitempty"`
+	File          string        `json:"file"`
+	EntryContract string        `json:"entry_contract,omitempty"`
+	EntryFn       string        `json:"entry_fn,omitempty"`
+	Bindings      []BindingInfo `json:"bindings"`
+}
+
+type BindingInfo struct {
+	Unit     string            `json:"unit"`
+	Contract string            `json:"contract"`
+	Needs    map[string]string `json:"needs,omitempty"`
+}
+
+type ContractInfo struct {
+	Name    string           `json:"name"`
+	Summary string           `json:"summary"`
+	Tags    []string         `json:"tags,omitempty"`
+	File    string           `json:"file"`
+	Types   []string         `json:"types,omitempty"`
+	Fns     []ContractFnInfo `json:"fns"`
+}
+    </search>
+    <with>
+type WorldInfo struct {
+	Name          string        `json:"name"`
+	Summary       string        `json:"summary"`
+	Tags          []string      `json:"tags,omitempty"`
+	File          string        `json:"file"`
+	Uses          []UseInfo     `json:"uses,omitempty"`
+	Exports       []ExportInfo  `json:"exports,omitempty"`
+	EntryContract string        `json:"entry_contract,omitempty"`
+	EntryFn       string        `json:"entry_fn,omitempty"`
+	Bindings      []BindingInfo `json:"bindings"`
+}
+
+type UseInfo struct {
+	Package string `json:"package"`
+	Alias   string `json:"alias,omitempty"`
+}
+
+type ExportInfo struct {
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+}
+
+type BindingInfo struct {
+	Unit     string            `json:"unit"`
+	Contract string            `json:"contract"`
+	Needs    map[string]string `json:"needs,omitempty"`
+}
+
+type ContractInfo struct {
+	Name      string           `json:"name"`
+	Package   string           `json:"package,omitempty"`
+	IsForeign bool             `json:"is_foreign,omitempty"`
+	Summary   string           `json:"summary"`
+	Tags      []string         `json:"tags,omitempty"`
+	File      string           `json:"file"`
+	Types     []string         `json:"types,omitempty"`
+	Fns       []ContractFnInfo `json:"fns"`
+}
+    </with>
+  </replace>
+
+  <replace path="pkg/mapir/mapir.go">
+    <search>
+type UnitInfo struct {
+	Name       string       `json:"name"`
+	Summary    string       `json:"summary"`
+	Tags       []string     `json:"tags,omitempty"`
+	File       string       `json:"file"`
+	Implements string       `json:"implements,omitempty"`
+	Requires   []string     `json:"requires,omitempty"`
+	Fns        []FnInfo     `json:"fns"`
+	Verifies   []VerifyInfo `json:"verifies,omitempty"`
+}
+    </search>
+    <with>
+type UnitInfo struct {
+	Name       string       `json:"name"`
+	Package    string       `json:"package,omitempty"`
+	Summary    string       `json:"summary"`
+	Tags       []string     `json:"tags,omitempty"`
+	File       string       `json:"file"`
+	Implements string       `json:"implements,omitempty"`
+	Requires   []string     `json:"requires,omitempty"`
+	Fns        []FnInfo     `json:"fns"`
+	Verifies   []VerifyInfo `json:"verifies,omitempty"`
+}
+    </with>
+  </replace>
+
+  <replace path="pkg/mapir/mapir.go">
+    <search>
+		for _, b := range w.Bindings {
+			bi := BindingInfo{Unit: b.UnitName, Contract: b.ContractName}
+			if len(b.Needs) > 0 {
+				bi.Needs = make(map[string]string)
+				for _, n := range b.Needs {
+					bi.Needs[n.Contract] = n.TargetUnit
+				}
+			}
+			wi.Bindings = append(wi.Bindings, bi)
+		}
+		m.World = wi
+	}
+
+	cnames := make([]string, 0, len(proj.Contracts))
+	for n := range proj.Contracts {
+		cnames = append(cnames, n)
+	}
+	sort.Strings(cnames)
+	for _, n := range cnames {
+		c := proj.Contracts[n]
+		ci := ContractInfo{
+			Name:    c.Name,
+			Summary: c.Summary,
+			Tags:    c.Tags,
+			File:    proj.ContractPrograms[n].File,
+		}
+		for _, s := range c.Structs {
+			ci.Types = append(ci.Types, "struct "+s.Name)
+		}
+		for _, e := range c.Enums {
+			ci.Types = append(ci.Types, "enum "+e.Name)
+		}
+		for _, cf := range c.Fns {
+			uses := cf.Uses
+			if len(uses) == 0 {
+				uses = []string{"pure"}
+			}
+			cfi := ContractFnInfo{
+				Name:       cf.Name,
+				Intent:     cf.Intent,
+				Tags:       cf.Tags,
+				Params:     portsFromParams(cf.Params),
+				ReturnType: typecheck.TypeString(cf.ReturnType),
+				Uses:       uses,
+			}
+			for _, req := range cf.Requires {
+				msg := req.Message
+				if msg == "" {
+					msg = exprHint(req.Cond)
+				}
+				cfi.Requires = append(cfi.Requires, msg)
+			}
+			for _, ens := range cf.Ensures {
+				msg := ens.Message
+				if msg == "" {
+					msg = exprHint(ens.Cond)
+				}
+				cfi.Ensures = append(cfi.Ensures, msg)
+			}
+			ci.Fns = append(ci.Fns, cfi)
+		}
+		m.Contracts = append(m.Contracts, ci)
+	}
+
+	unames := make([]string, 0, len(proj.Units))
+	for n := range proj.Units {
+		unames = append(unames, n)
+	}
+	sort.Strings(unames)
+	for _, n := range unames {
+		u := proj.Units[n]
+		up := proj.UnitPrograms[n]
+		ui := UnitInfo{
+			Name:       u.Name,
+			Summary:    u.Summary,
+			Tags:       u.Tags,
+			File:       up.File,
+			Implements: u.Implements,
+			Requires:   u.Requires,
+		}
+		for _, fn := range up.Fns {
+			uses := fn.Uses
+			if len(uses) == 0 {
+				uses = []string{"pure"}
+			}
+			fi := FnInfo{
+				Name:       fn.Name,
+				Intent:     fn.Intent,
+				Tags:       fn.Tags,
+				Uses:       uses,
+				Params:     portsFromParams(fn.Params),
+				ReturnType: typecheck.TypeString(fn.ReturnType),
+				EntryStep:  fn.EntryStep,
+				Line:       fn.Span.Line,
+				EndLine:    fn.Span.EndLine,
+			}
+			for _, st := range fn.Steps {
+				si := StepInfo{
+					ID:      st.ID,
+					Summary: st.Summary,
+					Tags:    st.Tags,
+					Inputs:  portsFromParams(st.Inputs),
+					Line:    st.Span.Line,
+					EndLine: st.Span.EndLine,
+				}
+				if st.Output != nil {
+					si.Output = typecheck.TypeString(st.Output)
+				}
+				collectStepFlow(st.Body, &si, "next")
+				fi.Steps = append(fi.Steps, si)
+			}
+			ui.Fns = append(ui.Fns, fi)
+		}
+		for _, v := range up.Verifies {
+			ui.Verifies = append(ui.Verifies, VerifyInfo{
+				Name:    v.Name,
+				Line:    v.Span.Line,
+				EndLine: v.Span.EndLine,
+			})
+		}
+		m.Units = append(m.Units, ui)
+	}
+
+	return m
+}
+    </search>
+    <with>
+		for _, u := range w.Uses {
+			ui := UseInfo{Package: u.Package}
+			if u.Alias != u.Package {
+				ui.Alias = u.Alias
+			}
+			wi.Uses = append(wi.Uses, ui)
+		}
+		for _, e := range w.Exports {
+			wi.Exports = append(wi.Exports, ExportInfo{Kind: e.Kind, Name: e.Name})
+		}
+		for _, b := range w.Bindings {
+			bi := BindingInfo{Unit: b.UnitName, Contract: b.ContractName}
+			if len(b.Needs) > 0 {
+				bi.Needs = make(map[string]string)
+				for _, n := range b.Needs {
+					if n.TargetPackage != "" {
+						bi.Needs[n.Contract] = n.TargetPackage + "::" + n.TargetUnit
+					} else {
+						bi.Needs[n.Contract] = n.TargetUnit
+					}
+				}
+			}
+			wi.Bindings = append(wi.Bindings, bi)
+		}
+		m.World = wi
+	}
+
+	appendContract := func(owner *typecheck.CheckedProject, cn string, pkgAlias string) {
+		c := owner.Project.Contracts[cn]
+		fkey := cn
+		if owner.PkgKey != "" {
+			fkey = owner.PkgKey + "::" + cn
+		}
+		_, isForeign := owner.ForeignContracts[fkey]
+		ci := ContractInfo{
+			Name:      c.Name,
+			Package:   pkgAlias,
+			IsForeign: isForeign,
+			Summary:   c.Summary,
+			Tags:      c.Tags,
+			File:      owner.Project.ContractPrograms[cn].File,
+		}
+		for _, s := range c.Structs {
+			ci.Types = append(ci.Types, "struct "+s.Name)
+		}
+		for _, e := range c.Enums {
+			ci.Types = append(ci.Types, "enum "+e.Name)
+		}
+		for _, cf := range c.Fns {
+			uses := cf.Uses
+			if len(uses) == 0 {
+				uses = []string{"pure"}
+			}
+			cfi := ContractFnInfo{
+				Name:       cf.Name,
+				Intent:     cf.Intent,
+				Tags:       cf.Tags,
+				Params:     portsFromParams(cf.Params),
+				ReturnType: typecheck.TypeString(cf.ReturnType),
+				Uses:       uses,
+			}
+			for _, req := range cf.Requires {
+				msg := req.Message
+				if msg == "" {
+					msg = exprHint(req.Cond)
+				}
+				cfi.Requires = append(cfi.Requires, msg)
+			}
+			for _, ens := range cf.Ensures {
+				msg := ens.Message
+				if msg == "" {
+					msg = exprHint(ens.Cond)
+				}
+				cfi.Ensures = append(cfi.Ensures, msg)
+			}
+			ci.Fns = append(ci.Fns, cfi)
+		}
+		m.Contracts = append(m.Contracts, ci)
+	}
+
+	appendUnit := func(owner *typecheck.CheckedProject, un string, pkgAlias string) {
+		u := owner.Project.Units[un]
+		up := owner.Project.UnitPrograms[un]
+		ui := UnitInfo{
+			Name:       u.Name,
+			Package:    pkgAlias,
+			Summary:    u.Summary,
+			Tags:       u.Tags,
+			File:       up.File,
+			Implements: u.Implements,
+			Requires:   u.Requires,
+		}
+		for _, fn := range up.Fns {
+			uses := fn.Uses
+			if len(uses) == 0 {
+				uses = []string{"pure"}
+			}
+			fi := FnInfo{
+				Name:       fn.Name,
+				Intent:     fn.Intent,
+				Tags:       fn.Tags,
+				Uses:       uses,
+				Params:     portsFromParams(fn.Params),
+				ReturnType: typecheck.TypeString(fn.ReturnType),
+				EntryStep:  fn.EntryStep,
+				Line:       fn.Span.Line,
+				EndLine:    fn.Span.EndLine,
+			}
+			for _, st := range fn.Steps {
+				si := StepInfo{
+					ID:      st.ID,
+					Summary: st.Summary,
+					Tags:    st.Tags,
+					Inputs:  portsFromParams(st.Inputs),
+					Line:    st.Span.Line,
+					EndLine: st.Span.EndLine,
+				}
+				if st.Output != nil {
+					si.Output = typecheck.TypeString(st.Output)
+				}
+				collectStepFlow(st.Body, &si, "next")
+				fi.Steps = append(fi.Steps, si)
+			}
+			ui.Fns = append(ui.Fns, fi)
+		}
+		for _, v := range up.Verifies {
+			ui.Verifies = append(ui.Verifies, VerifyInfo{
+				Name:    v.Name,
+				Line:    v.Span.Line,
+				EndLine: v.Span.EndLine,
+			})
+		}
+		m.Units = append(m.Units, ui)
+	}
+
+	cnames := make([]string, 0, len(proj.Contracts))
+	for n := range proj.Contracts {
+		cnames = append(cnames, n)
+	}
+	sort.Strings(cnames)
+	for _, n := range cnames {
+		appendContract(cp, n, "")
+	}
+
+	unames := make([]string, 0, len(proj.Units))
+	for n := range proj.Units {
+		unames = append(unames, n)
+	}
+	sort.Strings(unames)
+	for _, n := range unames {
+		appendUnit(cp, n, "")
+	}
+
+	// Include ONLY explicitly exported contracts & units from `use`d libraries.
+	// Internal helper contracts and units stay private and invisible.
+	aliases := make([]string, 0, len(cp.UseAliases))
+	for a := range cp.UseAliases {
+		aliases = append(aliases, a)
+	}
+	sort.Strings(aliases)
+	for _, alias := range aliases {
+		depName := cp.UseAliases[alias]
+		depCP := cp.Deps[depName]
+		if depCP == nil {
+			continue
+		}
+		dcNames := make([]string, 0, len(depCP.Project.Contracts))
+		for cn := range depCP.Project.Contracts {
+			if depCP.Project.ExportedContracts[cn] {
+				dcNames = append(dcNames, cn)
+			}
+		}
+		sort.Strings(dcNames)
+		for _, cn := range dcNames {
+			appendContract(depCP, cn, alias)
+		}
+		duNames := make([]string, 0, len(depCP.Project.Units))
+		for un := range depCP.Project.Units {
+			if depCP.Project.ExportedUnits[un] {
+				duNames = append(duNames, un)
+			}
+		}
+		sort.Strings(duNames)
+		for _, un := range duNames {
+			appendUnit(depCP, un, alias)
+		}
+	}
+
+	return m
+}
+    </with>
+  </replace>
+
+  <replace path="pkg/mapir/mapir.go">
+    <search>
+	if m.World != nil {
+		fmt.Fprintf(&sb, "WORLD %s — %s\n", m.World.Name, m.World.Summary)
+		if m.World.EntryContract != "" {
+			fmt.Fprintf(&sb, "  entry: %s::%s\n", m.World.EntryContract, m.World.EntryFn)
+		}
+		sb.WriteString("\n")
+	}
+	sb.WriteString("CONTRACTS (sealed walls)\n")
+	for _, c := range m.Contracts {
+		tags := ""
+		if len(c.Tags) > 0 {
+			tags = " " + strings.Join(c.Tags, " ")
+		}
+		fmt.Fprintf(&sb, "  [contract] %s%s — %s\n", c.Name, tags, c.Summary)
+		for _, fn := range c.Fns {
+			fmt.Fprintf(&sb, "      fn %s -> %s  [uses: %s]\n", fn.Name, fn.ReturnType, strings.Join(fn.Uses, ", "))
+		}
+	}
+	sb.WriteString("\nUNITS (one file = one logic unit)\n")
+	for _, u := range m.Units {
+		fmt.Fprintf(&sb, "  [unit] %s  implements %s", u.Name, u.Implements)
+		if len(u.Requires) > 0 {
+			fmt.Fprintf(&sb, "  requires [%s]", strings.Join(u.Requires, ", "))
+		}
+		sb.WriteString("\n")
+		fmt.Fprintf(&sb, "      %s\n", u.Summary)
+		if len(u.Verifies) > 0 {
+			fmt.Fprintf(&sb, "      verify: %d embedded test(s)\n", len(u.Verifies))
+		}
+	}
+    </search>
+    <with>
+	if m.World != nil {
+		fmt.Fprintf(&sb, "WORLD %s — %s\n", m.World.Name, m.World.Summary)
+		for _, u := range m.World.Uses {
+			if u.Alias != "" {
+				fmt.Fprintf(&sb, "  use: %s as %s\n", u.Package, u.Alias)
+			} else {
+				fmt.Fprintf(&sb, "  use: %s\n", u.Package)
+			}
+		}
+		for _, e := range m.World.Exports {
+			fmt.Fprintf(&sb, "  export: %s %s\n", e.Kind, e.Name)
+		}
+		if m.World.EntryContract != "" {
+			fmt.Fprintf(&sb, "  entry: %s::%s\n", m.World.EntryContract, m.World.EntryFn)
+		}
+		sb.WriteString("\n")
+	}
+	sb.WriteString("CONTRACTS (sealed walls)\n")
+	for _, c := range m.Contracts {
+		tags := ""
+		if len(c.Tags) > 0 {
+			tags = " " + strings.Join(c.Tags, " ")
+		}
+		displayName := c.Name
+		if c.Package != "" {
+			displayName = c.Package + "::" + c.Name
+		}
+		kind := "[contract]"
+		if c.IsForeign {
+			kind = "[foreign contract]"
+		}
+		fmt.Fprintf(&sb, "  %s %s%s — %s\n", kind, displayName, tags, c.Summary)
+		for _, fn := range c.Fns {
+			fmt.Fprintf(&sb, "      fn %s -> %s  [uses: %s]\n", fn.Name, fn.ReturnType, strings.Join(fn.Uses, ", "))
+		}
+	}
+	sb.WriteString("\nUNITS (one file = one logic unit)\n")
+	for _, u := range m.Units {
+		displayName := u.Name
+		if u.Package != "" {
+			displayName = u.Package + "::" + u.Name
+		}
+		fmt.Fprintf(&sb, "  [unit] %s  implements %s", displayName, u.Implements)
+		if len(u.Requires) > 0 {
+			fmt.Fprintf(&sb, "  requires [%s]", strings.Join(u.Requires, ", "))
+		}
+		sb.WriteString("\n")
+		fmt.Fprintf(&sb, "      %s\n", u.Summary)
+		if len(u.Verifies) > 0 {
+			fmt.Fprintf(&sb, "      verify: %d embedded test(s)\n", len(u.Verifies))
+		}
+	}
+    </with>
+  </replace>
+
+  <replace path="pkg/mapir/mapir.go">
+    <search>
+	for _, cn := range cnames {
+		cp, exists := proj.ContractPrograms[cn]
+		if !exists {
+			continue
+		}
+		raw, err := os.ReadFile(cp.File)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&sb, "## CONTRACT %s (%s)\n```ube\n%s\n```\n\n", cn, cp.File, strings.TrimSpace(string(raw)))
+	}
+    </search>
+    <with>
+	for _, cn := range cnames {
+		cprog, exists := proj.ContractPrograms[cn]
+		label := cn
+		if !exists {
+			// Fall back ONLY to explicitly exported contracts from `use`d libraries.
+			for _, ci := range m.Contracts {
+				if ci.Name == cn && ci.Package != "" {
+					cprog = &ast.Program{File: ci.File}
+					label = ci.Package + "::" + cn
+					exists = true
+					break
+				}
+			}
+		}
+		if !exists {
+			continue
+		}
+		raw, err := os.ReadFile(cprog.File)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&sb, "## CONTRACT %s (%s)\n```ube\n%s\n```\n\n", label, cprog.File, strings.TrimSpace(string(raw)))
+	}
+    </with>
+  </replace>
+
+  <!-- 8. NativeC backend: multi-package namespacing, internal dep wiring, and foreign C11 vtable trap wrappers -->
+  <replace path="pkg/targets/nativec/nativec.go">
+    <search>
+type Output struct {
+	SourceName string
+	SourceCode string
+}
+
+type cGen struct {
+	cp            *typecheck.CheckedProject
+	opts          Options
+	slices        map[string]string
+	results       map[string]string
+	optionals     map[string]string
+	typeDecls     []string
+	varTypes      map[string]ast.TypeExpr
+	ptrVars       map[string]bool
+	curUnit       string
+	curFn         *ast.FnDecl
+	curContractFn *ast.ContractFnDecl
+	curRepeat     *ast.RepeatExpr
+	tmpCounter    int
+}
+    </search>
+    <with>
+type Output struct {
+	SourceName   string
+	SourceCode   string
+	TypesHeader  string // written as ube_types.h when foreign C shims are present
+	ForeignCDeps []ForeignCBuild
+}
+
+// ForeignCBuild describes a foreign library's C11 shim inputs to compile & link.
+type ForeignCBuild struct {
+	PkgKey  string
+	RootDir string
+	Shim    ast.NativeCShim
+}
+
+type cGen struct {
+	cp            *typecheck.CheckedProject
+	rootCP        *typecheck.CheckedProject
+	pkgs          []*typecheck.CheckedProject // topological order (deps first, root last)
+	opts          Options
+	slices        map[string]string
+	results       map[string]string
+	optionals     map[string]string
+	typeDecls     []string
+	varTypes      map[string]ast.TypeExpr
+	ptrVars       map[string]bool
+	curUnit       string
+	curUnitPrefix string
+	curFn         *ast.FnDecl
+	curContractFn *ast.ContractFnDecl
+	curRepeat     *ast.RepeatExpr
+	tmpCounter    int
+}
+
+func pkgPrefix(pkgKey string) string {
+	if pkgKey == "" {
+		return ""
+	}
+	return ast.SanitizeIdent(pkgKey) + "__"
+}
+
+func collectPackages(root *typecheck.CheckedProject) []*typecheck.CheckedProject {
+	seen := make(map[*typecheck.CheckedProject]bool)
+	var order []*typecheck.CheckedProject
+	var visit func(*typecheck.CheckedProject)
+	visit = func(p *typecheck.CheckedProject) {
+		if p == nil || seen[p] {
+			return
+		}
+		seen[p] = true
+		depNames := make([]string, 0, len(p.Deps))
+		for n := range p.Deps {
+			depNames = append(depNames, n)
+		}
+		sort.Strings(depNames)
+		for _, n := range depNames {
+			visit(p.Deps[n])
+		}
+		order = append(order, p)
+	}
+	visit(root)
+	return order
+}
+
+func (g *cGen) contractVTableName(owner *typecheck.CheckedProject, contractName string) string {
+	if defPkg, ok := owner.ContractDefPkg[contractName]; ok {
+		return pkgPrefix(defPkg) + contractName + "_VTable"
+	}
+	return pkgPrefix(owner.PkgKey) + contractName + "_VTable"
+}
+
+func (g *cGen) unitSym(pkgKey, unitName string) string {
+	return pkgPrefix(pkgKey) + unitName
+}
+
+func (g *cGen) foreignVTableSym(pkgKey, contractName string) string {
+	return "_vtable_foreign_" + pkgPrefix(pkgKey) + contractName
+}
+    </with>
+  </replace>
+
+  <replace path="pkg/targets/nativec/nativec.go">
+    <search>
+// Emit generates a single self-contained ISO C11 file with contract vtables,
+// forward-label typed steps, runtime require/ensure traps, and optional trace hooks.
+func Emit(cp *typecheck.CheckedProject, opts Options) Output {
+	g := &cGen{
+		cp:        cp,
+		opts:      opts,
+		slices:    make(map[string]string),
+		results:   make(map[string]string),
+		optionals: make(map[string]string),
+		varTypes:  make(map[string]ast.TypeExpr),
+		ptrVars:   make(map[string]bool),
+	}
+
+	var sb strings.Builder
+	sb.WriteString("/* Generated by ube 0.0.1-alpha (C11 target) */\n")
+	sb.WriteString("#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <stdio.h>\n#include <string.h>\n\n")
+	sb.WriteString("typedef struct ube_str { const char* ptr; size_t len; } ube_str;\n")
+	sb.WriteString("static inline ube_str ube_str_lit(const char* s) { return (ube_str){ s, strlen(s) }; }\n")
+	sb.WriteString("static inline void ube_println(ube_str s) { fwrite(s.ptr, 1, s.len, stdout); fputc('\\n', stdout); }\n")
+	sb.WriteString("static inline void ube_println_i32(int32_t v) { printf(\"%d\\n\", v); }\n")
+	sb.WriteString("static inline void ube_println_i64(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n")
+	sb.WriteString("static inline void ube_println_u64(uint64_t v) { printf(\"%llu\\n\", (unsigned long long)v); }\n")
+	sb.WriteString("static inline void ube_println_f32(float v) { printf(\"%g\\n\", v); }\n")
+	sb.WriteString("static inline void ube_println_f64(double v) { printf(\"%g\\n\", v); }\n")
+	sb.WriteString("static inline void ube_println_bool(bool v) { puts(v ? \"true\" : \"false\"); }\n")
+
+	if opts.Trace {
+		sb.WriteString("\nstatic FILE* _ube_trace_fp = NULL;\n")
+		sb.WriteString("static void _ube_trace_open(void) {\n    const char* p = getenv(\"UBE_TRACE\");\n    if (!p || !*p) p = \".ube-trace.jsonl\";\n    _ube_trace_fp = fopen(p, \"w\");\n}\n")
+		sb.WriteString("static void _ube_trace_step(const char* u, const char* f, const char* s) {\n    if (_ube_trace_fp) { fprintf(_ube_trace_fp, \"{\\\"event\\\":\\\"step\\\",\\\"unit\\\":\\\"%s\\\",\\\"fn\\\":\\\"%s\\\",\\\"step\\\":\\\"%s\\\"}\\n\", u, f, s); fflush(_ube_trace_fp); }\n}\n")
+		sb.WriteString("static void _ube_trace_close(void) { if (_ube_trace_fp) { fclose(_ube_trace_fp); _ube_trace_fp = NULL; } }\n")
+	}
+	sb.WriteString("\n")
+
+	structNames := sortedStructKeys(cp.Structs)
+	for _, n := range structNames {
+		fmt.Fprintf(&sb, "typedef struct %s %s;\n", n, n)
+	}
+	enumNames := sortedEnumKeys(cp.Enums)
+	for _, n := range enumNames {
+		fmt.Fprintf(&sb, "typedef struct %s %s;\n", n, n)
+	}
+	sb.WriteString("\n")
+
+	for _, n := range structNames {
+		s := cp.Structs[n]
+		fmt.Fprintf(&sb, "struct %s {\n", s.Name)
+		for _, f := range s.Fields {
+			fmt.Fprintf(&sb, "    %s %s;\n", g.mapType(f.Type, ast.LoanNone), f.Name)
+		}
+		sb.WriteString("};\n\n")
+	}
+
+	for _, n := range enumNames {
+		e := cp.Enums[n]
+		sb.WriteString("typedef enum {\n")
+		for i, v := range e.Variants {
+			fmt.Fprintf(&sb, "    %s_%s = %d,\n", e.Name, v.Name, i)
+		}
+		fmt.Fprintf(&sb, "} %s_Tag;\nstruct %s {\n    %s_Tag tag;\n", e.Name, e.Name, e.Name)
+		hasPayload := false
+		for _, v := range e.Variants {
+			if len(v.Fields) > 0 {
+				hasPayload = true
+			}
+		}
+		if hasPayload {
+			sb.WriteString("    union {\n")
+			for _, v := range e.Variants {
+				if len(v.Fields) == 0 {
+					continue
+				}
+				sb.WriteString("        struct { ")
+				for fi, ft := range v.Fields {
+					fmt.Fprintf(&sb, "%s _%d; ", g.mapType(ft, ast.LoanNone), fi)
+				}
+				fmt.Fprintf(&sb, "} %s;\n", v.Name)
+			}
+			sb.WriteString("    } data;\n")
+		}
+		sb.WriteString("};\n\n")
+	}
+
+	g.prescanTypes()
+	for _, td := range g.typeDecls {
+		sb.WriteString(td)
+		sb.WriteString("\n")
+	}
+	sb.WriteString("\n")
+
+	cnames := sortedContractKeys(cp.Contracts)
+	for _, cn := range cnames {
+		c := cp.Contracts[cn]
+		fmt.Fprintf(&sb, "/* contract %s: %s */\ntypedef struct %s_VTable {\n", c.Name, sanitizeComment(c.Summary), c.Name)
+		for _, cf := range c.Fns {
+			ret := g.mapType(cf.ReturnType, ast.LoanNone)
+			var params []string
+			for _, p := range cf.Params {
+				params = append(params, g.mapType(p.Type, p.Loan))
+			}
+			if len(params) == 0 {
+				params = []string{"void"}
+			}
+			fmt.Fprintf(&sb, "    %s (*%s)(%s);\n", ret, cf.Name, strings.Join(params, ", "))
+		}
+		fmt.Fprintf(&sb, "} %s_VTable;\n\n", c.Name)
+	}
+
+	unames := sortedUnitKeys(cp.Project.Units)
+	for _, un := range unames {
+		u := cp.Project.Units[un]
+		for _, req := range u.Requires {
+			fmt.Fprintf(&sb, "static const %s_VTable* _dep_%s_%s = NULL;\n", req, u.Name, req)
+		}
+		for _, fn := range cp.Project.UnitPrograms[un].Fns {
+			fmt.Fprintf(&sb, "static %s;\n", g.fnSignature(u.Name, fn))
+		}
+	}
+	sb.WriteString("\n")
+
+	for _, un := range unames {
+		u := cp.Project.Units[un]
+		up := cp.Project.UnitPrograms[un]
+		g.curUnit = u.Name
+		fmt.Fprintf(&sb, "/* unit %s: %s */\n", u.Name, sanitizeComment(u.Summary))
+		for _, fn := range up.Fns {
+			g.emitFn(&sb, u, fn)
+		}
+		if u.Implements != "" {
+			if c := cp.Contracts[u.Implements]; c != nil {
+				fmt.Fprintf(&sb, "static const %s_VTable _vtable_%s = {\n", c.Name, u.Name)
+				for _, cf := range c.Fns {
+					fmt.Fprintf(&sb, "    .%s = %s_%s,\n", cf.Name, u.Name, cf.Name)
+				}
+				sb.WriteString("};\n\n")
+			}
+		}
+		for vi, v := range up.Verifies {
+			g.emitVerify(&sb, u, v, vi)
+		}
+	}
+
+	sb.WriteString("static void _ube_world_wire(void) {\n")
+	if cp.Project.World != nil {
+		for _, b := range cp.Project.World.Bindings {
+			for _, n := range b.Needs {
+				fmt.Fprintf(&sb, "    _dep_%s_%s = &_vtable_%s;\n", b.UnitName, n.Contract, n.TargetUnit)
+			}
+		}
+	}
+	sb.WriteString("}\n\n")
+
+	if opts.Verify {
+		sb.WriteString("int main(void) {\n")
+		if opts.Trace {
+			sb.WriteString("    _ube_trace_open();\n")
+		}
+		sb.WriteString("    _ube_world_wire();\n    int _passed = 0;\n")
+		for _, un := range unames {
+			for vi, v := range cp.Project.UnitPrograms[un].Verifies {
+				fmt.Fprintf(&sb, "    printf(\"VERIFY %s :: %%s ... \", %q);\n    _verify_%s_%d();\n    puts(\"PASS\");\n    _passed++;\n", un, v.Name, un, vi)
+			}
+		}
+		if opts.Trace {
+			sb.WriteString("    _ube_trace_close();\n")
+		}
+		sb.WriteString("    printf(\"verified: %d test(s) passed\\n\", _passed);\n    return 0;\n}\n")
+	} else if cp.Project.World != nil && cp.Project.World.EntryFn != "" {
+		w := cp.Project.World
+		entryUnit := w.EntryContract
+		if _, isUnit := cp.Project.Units[entryUnit]; !isUnit {
+			entryUnit = cp.UnitOfContract[entryUnit]
+		}
+		sb.WriteString("int main(void) {\n")
+		if opts.Trace {
+			sb.WriteString("    _ube_trace_open();\n")
+		}
+		sb.WriteString("    _ube_world_wire();\n")
+		if fn, ok := cp.UnitFns[entryUnit+"."+w.EntryFn]; ok && len(fn.Params) == 0 {
+			fmt.Fprintf(&sb, "    (void)%s_%s();\n", entryUnit, w.EntryFn)
+		}
+		if opts.Trace {
+			sb.WriteString("    _ube_trace_close();\n")
+		}
+		sb.WriteString("    return 0;\n}\n")
+	}
+
+	return Output{SourceName: "ube_out.c", SourceCode: sb.String()}
+}
+    </search>
+    <with>
+// Emit generates a single self-contained ISO C11 file with contract vtables,
+// namespaced library units, foreign contract require/ensure trap wrappers,
+// forward-label typed steps, and optional trace hooks.
+func Emit(cp *typecheck.CheckedProject, opts Options) Output {
+	pkgs := collectPackages(cp)
+	g := &cGen{
+		cp:        cp,
+		rootCP:    cp,
+		pkgs:      pkgs,
+		opts:      opts,
+		slices:    make(map[string]string),
+		results:   make(map[string]string),
+		optionals: make(map[string]string),
+		varTypes:  make(map[string]ast.TypeExpr),
+		ptrVars:   make(map[string]bool),
+	}
+
+	// Collect foreign C11 shim build metadata across all packages.
+	var foreignDeps []ForeignCBuild
+	for _, p := range pkgs {
+		if p.Project.Manifest != nil && (len(p.Project.Manifest.Foreign.NativeC.Sources) > 0 || p.Project.Manifest.Foreign.NativeC.Header != "") {
+			foreignDeps = append(foreignDeps, ForeignCBuild{
+				PkgKey:  p.PkgKey,
+				RootDir: p.Project.RootDir,
+				Shim:    p.Project.Manifest.Foreign.NativeC,
+			})
+		}
+	}
+
+	// Collect deduplicated structs and enums across all packages.
+	allStructs := make(map[string]*ast.StructDecl)
+	allEnums := make(map[string]*ast.EnumDecl)
+	for _, p := range pkgs {
+		for n, s := range p.Structs {
+			if _, ok := allStructs[n]; !ok {
+				allStructs[n] = s
+			}
+		}
+		for n, e := range p.Enums {
+			if _, ok := allEnums[n]; !ok {
+				allEnums[n] = e
+			}
+		}
+	}
+
+	var typesBuf strings.Builder
+	typesBuf.WriteString("/* Generated by ube 0.0.1-alpha (shared types) */\n")
+	typesBuf.WriteString("#ifndef UBE_TYPES_H\n#define UBE_TYPES_H\n")
+	typesBuf.WriteString("#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <stdio.h>\n#include <string.h>\n\n")
+	typesBuf.WriteString("typedef struct ube_str { const char* ptr; size_t len; } ube_str;\n")
+	typesBuf.WriteString("static inline ube_str ube_str_lit(const char* s) { return (ube_str){ s, strlen(s) }; }\n")
+	typesBuf.WriteString("static inline void ube_println(ube_str s) { fwrite(s.ptr, 1, s.len, stdout); fputc('\\n', stdout); }\n")
+	typesBuf.WriteString("static inline void ube_println_i32(int32_t v) { printf(\"%d\\n\", v); }\n")
+	typesBuf.WriteString("static inline void ube_println_i64(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n")
+	typesBuf.WriteString("static inline void ube_println_u64(uint64_t v) { printf(\"%llu\\n\", (unsigned long long)v); }\n")
+	typesBuf.WriteString("static inline void ube_println_f32(float v) { printf(\"%g\\n\", v); }\n")
+	typesBuf.WriteString("static inline void ube_println_f64(double v) { printf(\"%g\\n\", v); }\n")
+	typesBuf.WriteString("static inline void ube_println_bool(bool v) { puts(v ? \"true\" : \"false\"); }\n\n")
+
+	structNames := sortedStructKeys(allStructs)
+	for _, n := range structNames {
+		fmt.Fprintf(&typesBuf, "typedef struct %s %s;\n", n, n)
+	}
+	enumNames := sortedEnumKeys(allEnums)
+	for _, n := range enumNames {
+		fmt.Fprintf(&typesBuf, "typedef struct %s %s;\n", n, n)
+	}
+	typesBuf.WriteString("\n")
+
+	for _, n := range structNames {
+		s := allStructs[n]
+		fmt.Fprintf(&typesBuf, "struct %s {\n", s.Name)
+		for _, f := range s.Fields {
+			fmt.Fprintf(&typesBuf, "    %s %s;\n", g.mapType(f.Type, ast.LoanNone), f.Name)
+		}
+		typesBuf.WriteString("};\n\n")
+	}
+
+	for _, n := range enumNames {
+		e := allEnums[n]
+		typesBuf.WriteString("typedef enum {\n")
+		for i, v := range e.Variants {
+			fmt.Fprintf(&typesBuf, "    %s_%s = %d,\n", e.Name, v.Name, i)
+		}
+		fmt.Fprintf(&typesBuf, "} %s_Tag;\nstruct %s {\n    %s_Tag tag;\n", e.Name, e.Name, e.Name)
+		hasPayload := false
+		for _, v := range e.Variants {
+			if len(v.Fields) > 0 {
+				hasPayload = true
+			}
+		}
+		if hasPayload {
+			typesBuf.WriteString("    union {\n")
+			for _, v := range e.Variants {
+				if len(v.Fields) == 0 {
+					continue
+				}
+				typesBuf.WriteString("        struct { ")
+				for fi, ft := range v.Fields {
+					fmt.Fprintf(&typesBuf, "%s _%d; ", g.mapType(ft, ast.LoanNone), fi)
+				}
+				fmt.Fprintf(&typesBuf, "} %s;\n", v.Name)
+			}
+			typesBuf.WriteString("    } data;\n")
+		}
+		typesBuf.WriteString("};\n\n")
+	}
+
+	for _, p := range pkgs {
+		g.cp = p
+		g.prescanTypes()
+	}
+	g.cp = cp
+	for _, td := range g.typeDecls {
+		typesBuf.WriteString(td)
+		typesBuf.WriteString("\n")
+	}
+	typesBuf.WriteString("#endif\n")
+
+	var sb strings.Builder
+	sb.WriteString("/* Generated by ube 0.0.1-alpha (C11 target) */\n")
+	if len(foreignDeps) > 0 {
+		sb.WriteString("#include \"ube_types.h\"\n\n")
+	} else {
+		sb.WriteString(typesBuf.String())
+		sb.WriteString("\n")
+	}
+
+	if opts.Trace {
+		sb.WriteString("static FILE* _ube_trace_fp = NULL;\n")
+		sb.WriteString("static void _ube_trace_open(void) {\n    const char* p = getenv(\"UBE_TRACE\");\n    if (!p || !*p) p = \".ube-trace.jsonl\";\n    _ube_trace_fp = fopen(p, \"w\");\n}\n")
+		sb.WriteString("static void _ube_trace_step(const char* u, const char* f, const char* s) {\n    if (_ube_trace_fp) { fprintf(_ube_trace_fp, \"{\\\"event\\\":\\\"step\\\",\\\"unit\\\":\\\"%s\\\",\\\"fn\\\":\\\"%s\\\",\\\"step\\\":\\\"%s\\\"}\\n\", u, f, s); fflush(_ube_trace_fp); }\n}\n")
+		sb.WriteString("static void _ube_trace_close(void) { if (_ube_trace_fp) { fclose(_ube_trace_fp); _ube_trace_fp = NULL; } }\n\n")
+	}
+
+	// Emit VTable typedefs for every contract defined in every package.
+	for _, p := range pkgs {
+		g.cp = p
+		cnames := sortedContractKeys(p.Project.Contracts)
+		for _, cn := range cnames {
+			c := p.Project.Contracts[cn]
+			vtName := pkgPrefix(p.PkgKey) + c.Name + "_VTable"
+			fmt.Fprintf(&sb, "/* contract %s%s: %s */\ntypedef struct %s {\n", pkgPrefix(p.PkgKey), c.Name, sanitizeComment(c.Summary), vtName)
+			for _, cf := range c.Fns {
+				ret := g.mapType(cf.ReturnType, ast.LoanNone)
+				var params []string
+				for _, param := range cf.Params {
+					params = append(params, g.mapType(param.Type, param.Loan))
+				}
+				if len(params) == 0 {
+					params = []string{"void"}
+				}
+				fmt.Fprintf(&sb, "    %s (*%s)(%s);\n", ret, cf.Name, strings.Join(params, ", "))
+			}
+			fmt.Fprintf(&sb, "} %s;\n\n", vtName)
+		}
+	}
+
+	// Emit dependency pointers & forward declarations for every unit across all packages.
+	for _, p := range pkgs {
+		g.cp = p
+		unames := sortedUnitKeys(p.Project.Units)
+		for _, un := range unames {
+			u := p.Project.Units[un]
+			usym := g.unitSym(p.PkgKey, u.Name)
+			for _, req := range u.Requires {
+				vtName := g.contractVTableName(p, req)
+				fmt.Fprintf(&sb, "static const %s* _dep_%s_%s = NULL;\n", vtName, usym, req)
+			}
+			for _, fn := range p.Project.UnitPrograms[un].Fns {
+				fmt.Fprintf(&sb, "static %s;\n", g.fnSignature(usym, fn))
+			}
+		}
+	}
+	sb.WriteString("\n")
+
+	// Emit foreign contract wrappers (runtime require/ensure wall around extern C shims).
+	emittedForeign := make(map[string]bool)
+	for _, p := range pkgs {
+		g.cp = p
+		fkeys := make([]string, 0, len(p.ForeignContracts))
+		for k := range p.ForeignContracts {
+			fkeys = append(fkeys, k)
+		}
+		sort.Strings(fkeys)
+		for _, fk := range fkeys {
+			if emittedForeign[fk] {
+				continue
+			}
+			emittedForeign[fk] = true
+			fi := p.ForeignContracts[fk]
+			c := p.Project.Contracts[fi.Contract]
+			if c == nil {
+				continue
+			}
+			g.emitForeignContract(&sb, p, fi, c)
+		}
+	}
+
+	// Emit unit implementations & vtables across all packages (deps first, root last).
+	for _, p := range pkgs {
+		g.cp = p
+		g.curUnitPrefix = pkgPrefix(p.PkgKey)
+		unames := sortedUnitKeys(p.Project.Units)
+		for _, un := range unames {
+			u := p.Project.Units[un]
+			up := p.Project.UnitPrograms[un]
+			g.curUnit = u.Name
+			usym := g.unitSym(p.PkgKey, u.Name)
+			fmt.Fprintf(&sb, "/* unit %s: %s */\n", usym, sanitizeComment(u.Summary))
+			for _, fn := range up.Fns {
+				g.emitFn(&sb, u, fn)
+			}
+			if u.Implements != "" {
+				if c := p.Contracts[u.Implements]; c != nil {
+					vtName := g.contractVTableName(p, u.Implements)
+					fmt.Fprintf(&sb, "static const %s _vtable_%s = {\n", vtName, usym)
+					for _, cf := range c.Fns {
+						fmt.Fprintf(&sb, "    .%s = %s_%s,\n", cf.Name, usym, cf.Name)
+					}
+					sb.WriteString("};\n\n")
+				}
+			}
+			// Only emit verify tests for the root project.
+			if p == cp {
+				for vi, v := range up.Verifies {
+					g.emitVerify(&sb, u, v, vi)
+				}
+			}
+		}
+	}
+
+	g.cp = cp
+	g.curUnitPrefix = ""
+
+	// Wire every package's world bindings (internal dependency worlds + root world).
+	sb.WriteString("static void _ube_world_wire(void) {\n")
+	for _, p := range pkgs {
+		if p.Project.World == nil {
+			continue
+		}
+		for _, b := range p.Project.World.Bindings {
+			usym := g.unitSym(p.PkgKey, b.UnitName)
+			for _, n := range b.Needs {
+				if bt, ok := p.UnitBindingKeys[b.UnitName+"."+n.Contract]; ok {
+					if bt.IsForeign {
+						fmt.Fprintf(&sb, "    _dep_%s_%s = &%s;\n", usym, n.Contract, g.foreignVTableSym(bt.PkgKey, bt.Contract))
+					} else {
+						fmt.Fprintf(&sb, "    _dep_%s_%s = &_vtable_%s;\n", usym, n.Contract, g.unitSym(bt.PkgKey, bt.UnitName))
+					}
+				} else {
+					fmt.Fprintf(&sb, "    _dep_%s_%s = &_vtable_%s;\n", usym, n.Contract, g.unitSym(p.PkgKey, n.TargetUnit))
+				}
+			}
+		}
+	}
+	sb.WriteString("}\n\n")
+
+	unames := sortedUnitKeys(cp.Project.Units)
+	if opts.Verify {
+		sb.WriteString("int main(void) {\n")
+		if opts.Trace {
+			sb.WriteString("    _ube_trace_open();\n")
+		}
+		sb.WriteString("    _ube_world_wire();\n    int _passed = 0;\n")
+		for _, un := range unames {
+			for vi, v := range cp.Project.UnitPrograms[un].Verifies {
+				fmt.Fprintf(&sb, "    printf(\"VERIFY %s :: %%s ... \", %q);\n    _verify_%s_%d();\n    puts(\"PASS\");\n    _passed++;\n", un, v.Name, un, vi)
+			}
+		}
+		if opts.Trace {
+			sb.WriteString("    _ube_trace_close();\n")
+		}
+		sb.WriteString("    printf(\"verified: %d test(s) passed\\n\", _passed);\n    return 0;\n}\n")
+	} else if cp.Project.World != nil && cp.Project.World.EntryFn != "" {
+		w := cp.Project.World
+		entryUnit := w.EntryContract
+		if _, isUnit := cp.Project.Units[entryUnit]; !isUnit {
+			entryUnit = cp.UnitOfContract[entryUnit]
+		}
+		sb.WriteString("int main(void) {\n")
+		if opts.Trace {
+			sb.WriteString("    _ube_trace_open();\n")
+		}
+		sb.WriteString("    _ube_world_wire();\n")
+		if fn, ok := cp.UnitFns[entryUnit+"."+w.EntryFn]; ok && len(fn.Params) == 0 {
+			fmt.Fprintf(&sb, "    (void)%s_%s();\n", entryUnit, w.EntryFn)
+		}
+		if opts.Trace {
+			sb.WriteString("    _ube_trace_close();\n")
+		}
+		sb.WriteString("    return 0;\n}\n")
+	}
+
+	return Output{
+		SourceName:   "ube_out.c",
+		SourceCode:   sb.String(),
+		TypesHeader:  typesBuf.String(),
+		ForeignCDeps: foreignDeps,
+	}
+}
+
+func (g *cGen) emitForeignContract(sb *strings.Builder, p *typecheck.CheckedProject, fi ast.ForeignContractInfo, c *ast.ContractDecl) {
+	prefix := pkgPrefix(fi.PkgKey)
+	abiPkg := ""
+	if fi.PkgKey != "" {
+		abiPkg = ast.SanitizeIdent(fi.PkgKey) + "_"
+	}
+	vtName := prefix + c.Name + "_VTable"
+	vtSym := g.foreignVTableSym(fi.PkgKey, c.Name)
+	fmt.Fprintf(sb, "/* foreign contract wall: %s%s */\n", prefix, c.Name)
+	for _, cf := range c.Fns {
+		extName := "ube_foreign_" + abiPkg + c.Name + "_" + cf.Name
+		wrapName := "_wrap_" + prefix + c.Name + "_" + cf.Name
+		retC := g.mapType(cf.ReturnType, ast.LoanNone)
+		var paramDecls []string
+		var paramNames []string
+		g.varTypes = make(map[string]ast.TypeExpr)
+		g.ptrVars = make(map[string]bool)
+		for i, param := range cf.Params {
+			pn := param.Name
+			if pn == "_" {
+				pn = fmt.Sprintf("_unused_%d", i)
+			}
+			paramDecls = append(paramDecls, fmt.Sprintf("%s %s", g.mapType(param.Type, param.Loan), pn))
+			paramNames = append(paramNames, pn)
+			g.varTypes[param.Name] = param.Type
+			if param.Loan != ast.LoanNone && !isSliceOrString(param.Type) {
+				g.ptrVars[param.Name] = true
+			}
+		}
+		sigParams := "void"
+		if len(paramDecls) > 0 {
+			sigParams = strings.Join(paramDecls, ", ")
+		}
+		fmt.Fprintf(sb, "extern %s %s(%s);\n", retC, extName, sigParams)
+		fmt.Fprintf(sb, "static %s %s(%s) {\n", retC, wrapName, sigParams)
+		if !g.opts.Release {
+			for _, req := range cf.Requires {
+				msg := req.Message
+				if msg == "" {
+					msg = "precondition failed"
+				}
+				fmt.Fprintf(sb, "    if (!(%s)) { fprintf(stderr, \"CONTRACT REQUIRE FAIL (%s%s::%s): %%s\\n\", %q); exit(1); }\n",
+					g.emitExpr(req.Cond), prefix, c.Name, cf.Name, msg)
+			}
+		}
+		callExpr := fmt.Sprintf("%s(%s)", extName, strings.Join(paramNames, ", "))
+		if cf.ReturnType == nil {
+			fmt.Fprintf(sb, "    %s;\n", callExpr)
+		} else if rt, isRes := cf.ReturnType.(*ast.ResultType); isRes {
+			fmt.Fprintf(sb, "    const %s _fres = %s;\n", retC, callExpr)
+			if !g.opts.Release && len(cf.Ensures) > 0 {
+				okC := g.mapType(rt.Ok, ast.LoanNone)
+				fmt.Fprintf(sb, "    if (_fres.is_ok) {\n        const %s result = _fres.ok;\n", okC)
+				for _, ens := range cf.Ensures {
+					msg := ens.Message
+					if msg == "" {
+						msg = "postcondition failed"
+					}
+					fmt.Fprintf(sb, "        if (!(%s)) { fprintf(stderr, \"CONTRACT ENSURE FAIL (%s%s::%s): %%s\\n\", %q); exit(1); }\n",
+						g.emitExpr(ens.Cond), prefix, c.Name, cf.Name, msg)
+				}
+				sb.WriteString("    }\n")
+			}
+			sb.WriteString("    return _fres;\n")
+		} else {
+			fmt.Fprintf(sb, "    const %s result = %s;\n", retC, callExpr)
+			if !g.opts.Release {
+				for _, ens := range cf.Ensures {
+					msg := ens.Message
+					if msg == "" {
+						msg = "postcondition failed"
+					}
+					fmt.Fprintf(sb, "    if (!(%s)) { fprintf(stderr, \"CONTRACT ENSURE FAIL (%s%s::%s): %%s\\n\", %q); exit(1); }\n",
+						g.emitExpr(ens.Cond), prefix, c.Name, cf.Name, msg)
+				}
+			}
+			sb.WriteString("    return result;\n")
+		}
+		sb.WriteString("}\n")
+	}
+	fmt.Fprintf(sb, "static const %s %s = {\n", vtName, vtSym)
+	for _, cf := range c.Fns {
+		fmt.Fprintf(sb, "    .%s = _wrap_%s%s_%s,\n", cf.Name, prefix, c.Name, cf.Name)
+	}
+	sb.WriteString("};\n\n")
+}
+    </with>
+  </replace>
+
+  <replace path="pkg/targets/nativec/nativec.go">
+    <search>
+	fmt.Fprintf(sb, "/* intent: %s */\nstatic %s {\n", sanitizeComment(fn.Intent), g.fnSignature(u.Name, fn))
+    </search>
+    <with>
+	usym := g.curUnitPrefix + u.Name
+	fmt.Fprintf(sb, "/* intent: %s */\nstatic %s {\n", sanitizeComment(fn.Intent), g.fnSignature(usym, fn))
+    </with>
+  </replace>
+
+  <replace path="pkg/targets/nativec/nativec.go">
+    <search>
+		if e.IsContractCall {
+			var args []string
+			for _, a := range e.Args {
+				args = append(args, g.emitExpr(a))
+			}
+			if u, ok := g.cp.Project.Units[g.curUnit]; ok && u.Implements == e.Contract {
+				return fmt.Sprintf("%s_%s(%s)", g.curUnit, e.Method, strings.Join(args, ", "))
+			}
+			return fmt.Sprintf("_dep_%s_%s->%s(%s)", g.curUnit, e.Contract, e.Method, strings.Join(args, ", "))
+		}
+    </search>
+    <with>
+		if e.IsContractCall {
+			var args []string
+			for _, a := range e.Args {
+				args = append(args, g.emitExpr(a))
+			}
+			usym := g.curUnitPrefix + g.curUnit
+			if u, ok := g.cp.Project.Units[g.curUnit]; ok && u.Implements == e.Contract {
+				return fmt.Sprintf("%s_%s(%s)", usym, e.Method, strings.Join(args, ", "))
+			}
+			return fmt.Sprintf("_dep_%s_%s->%s(%s)", usym, e.Contract, e.Method, strings.Join(args, ", "))
+		}
+    </with>
+  </replace>
+
+  <replace path="pkg/targets/nativec/nativec.go">
+    <search>
+			if _, isUnitFn := g.cp.UnitFns[g.curUnit+"."+id.Name]; isUnitFn {
+				var args []string
+				for _, a := range e.Args {
+					args = append(args, g.emitExpr(a))
+				}
+				return fmt.Sprintf("%s_%s(%s)", g.curUnit, id.Name, strings.Join(args, ", "))
+			}
+    </search>
+    <with>
+			if _, isUnitFn := g.cp.UnitFns[g.curUnit+"."+id.Name]; isUnitFn {
+				var args []string
+				for _, a := range e.Args {
+					args = append(args, g.emitExpr(a))
+				}
+				return fmt.Sprintf("%s_%s(%s)", g.curUnitPrefix+g.curUnit, id.Name, strings.Join(args, ", "))
+			}
+    </with>
+  </replace>
+
+  <!-- 9. Rustgen backend: exported traits, namespaced dependency mods, foreign adapter wrappers -->
+  <replace path="pkg/targets/rustgen/rustgen.go">
+    <search>
+	// Emit units as Rust modules with impl blocks.
+	unames := make([]string, 0, len(cp.Project.Units))
+	for n := range cp.Project.Units {
+		unames = append(unames, n)
+	}
+	sort.Strings(unames)
+	for _, un := range unames {
+		u := cp.Project.Units[un]
+		up := cp.Project.UnitPrograms[un]
+		fmt.Fprintf(&sb, "/// %s\npub mod %s {\n    use super::*;\n", u.Summary, strings.ToLower(u.Name))
+		for _, s := range up.Structs {
+			emitRustStruct(&sb, s)
+		}
+		for _, e := range up.Enums {
+			emitRustEnum(&sb, e)
+		}
+		if len(u.Requires) == 0 {
+			fmt.Fprintf(&sb, "    pub struct %s;\n", u.Name)
+		} else {
+			var gparams, fields []string
+			for i, req := range u.Requires {
+				gp := fmt.Sprintf("T%d: %s", i, req)
+				gparams = append(gparams, gp)
+				fields = append(fields, fmt.Sprintf("pub %s: T%d", strings.ToLower(req), i))
+			}
+			fmt.Fprintf(&sb, "    pub struct %s<%s> { %s }\n", u.Name, strings.Join(gparams, ", "), strings.Join(fields, ", "))
+		}
+		if u.Implements != "" {
+			if len(u.Requires) == 0 {
+				fmt.Fprintf(&sb, "    impl %s for %s {\n", u.Implements, u.Name)
+			} else {
+				var gparams, gnames []string
+				for i, req := range u.Requires {
+					gparams = append(gparams, fmt.Sprintf("T%d: %s", i, req))
+					gnames = append(gnames, fmt.Sprintf("T%d", i))
+				}
+				fmt.Fprintf(&sb, "    impl<%s> %s for %s<%s> {\n", strings.Join(gparams, ", "), u.Implements, u.Name, strings.Join(gnames, ", "))
+			}
+			for _, fn := range up.Fns {
+				emitRustFn(&sb, cp, u, fn, "        ")
+			}
+			sb.WriteString("    }\n")
+		}
+		sb.WriteString("}\n\n")
+	}
+
+	return sb.String()
+}
+    </search>
+    <with>
+	// Emit foreign contract wrappers isolating unsafe/external FFI to a single trait impl.
+	fkeys := make([]string, 0, len(cp.ForeignContracts))
+	for k := range cp.ForeignContracts {
+		fkeys = append(fkeys, k)
+	}
+	sort.Strings(fkeys)
+	for _, fk := range fkeys {
+		fi := cp.ForeignContracts[fk]
+		c := cp.Contracts[fi.Contract]
+		if c == nil {
+			continue
+		}
+		fmt.Fprintf(&sb, "/// Foreign adapter wrapper for contract %s\npub struct %sForeign;\n", c.Name, c.Name)
+		fmt.Fprintf(&sb, "impl %s for %sForeign {\n", c.Name, c.Name)
+		for _, cf := range c.Fns {
+			var argNames []string
+			for _, p := range cf.Params {
+				argNames = append(argNames, p.Name)
+			}
+			fmt.Fprintf(&sb, "    fn %s(&self%s)%s {\n", cf.Name, rustParams(cf.Params), rustRet(cf.ReturnType))
+			for _, req := range cf.Requires {
+				fmt.Fprintf(&sb, "        debug_assert!(%s, %q);\n", rustExpr(req.Cond, nil), req.Message)
+			}
+			modPath := ""
+			if fi.Config.Rust.Crate != "" {
+				modPath = fi.Config.Rust.Crate + "::"
+			}
+			if fi.Config.Rust.Module != "" {
+				modPath += fi.Config.Rust.Module + "::"
+			}
+			call := fmt.Sprintf("%s%s(%s)", modPath, cf.Name, strings.Join(argNames, ", "))
+			if cf.ReturnType == nil {
+				fmt.Fprintf(&sb, "        %s;\n", call)
+			} else if _, isRes := cf.ReturnType.(*ast.ResultType); isRes {
+				fmt.Fprintf(&sb, "        let _fres = %s;\n", call)
+				if len(cf.Ensures) > 0 {
+					sb.WriteString("        if let Ok(ref result) = _fres {\n")
+					for _, ens := range cf.Ensures {
+						fmt.Fprintf(&sb, "            debug_assert!(%s, %q);\n", rustExpr(ens.Cond, nil), ens.Message)
+					}
+					sb.WriteString("        }\n")
+				}
+				sb.WriteString("        _fres\n")
+			} else {
+				fmt.Fprintf(&sb, "        let result = %s;\n", call)
+				for _, ens := range cf.Ensures {
+					fmt.Fprintf(&sb, "        debug_assert!(%s, %q);\n", rustExpr(ens.Cond, nil), ens.Message)
+				}
+				sb.WriteString("        result\n")
+			}
+			sb.WriteString("    }\n")
+		}
+		sb.WriteString("}\n\n")
+	}
+
+	// Emit dependency modules (with private internal units kept non-pub).
+	depAliases := make([]string, 0, len(cp.UseAliases))
+	for a := range cp.UseAliases {
+		depAliases = append(depAliases, a)
+	}
+	sort.Strings(depAliases)
+	for _, alias := range depAliases {
+		depCP := cp.Deps[cp.UseAliases[alias]]
+		if depCP == nil || len(depCP.Project.Units) == 0 {
+			continue
+		}
+		fmt.Fprintf(&sb, "/// Library package %s\npub mod %s {\n    use super::*;\n", alias, strings.ToLower(ast.SanitizeIdent(alias)))
+		dunames := make([]string, 0, len(depCP.Project.Units))
+		for n := range depCP.Project.Units {
+			dunames = append(dunames, n)
+		}
+		sort.Strings(dunames)
+		for _, un := range dunames {
+			vis := ""
+			if depCP.Project.ExportedUnits[un] {
+				vis = "pub "
+			}
+			emitRustUnit(&sb, depCP, depCP.Project.Units[un], depCP.Project.UnitPrograms[un], vis, "    ")
+		}
+		sb.WriteString("}\n\n")
+	}
+
+	// Emit root units as Rust modules with impl blocks.
+	unames := make([]string, 0, len(cp.Project.Units))
+	for n := range cp.Project.Units {
+		unames = append(unames, n)
+	}
+	sort.Strings(unames)
+	for _, un := range unames {
+		emitRustUnit(&sb, cp, cp.Project.Units[un], cp.Project.UnitPrograms[un], "pub ", "")
+	}
+
+	return sb.String()
+}
+
+func emitRustUnit(sb *strings.Builder, cp *typecheck.CheckedProject, u *ast.UnitDecl, up *ast.Program, vis string, indent string) {
+	fmt.Fprintf(sb, "%s/// %s\n%s%smod %s {\n%s    use super::*;\n", indent, u.Summary, indent, vis, strings.ToLower(u.Name), indent)
+	for _, s := range up.Structs {
+		emitRustStruct(sb, s)
+	}
+	for _, e := range up.Enums {
+		emitRustEnum(sb, e)
+	}
+	if len(u.Requires) == 0 {
+		fmt.Fprintf(sb, "%s    pub struct %s;\n", indent, u.Name)
+	} else {
+		var gparams, fields []string
+		for i, req := range u.Requires {
+			gp := fmt.Sprintf("T%d: %s", i, req)
+			gparams = append(gparams, gp)
+			fields = append(fields, fmt.Sprintf("pub %s: T%d", strings.ToLower(req), i))
+		}
+		fmt.Fprintf(sb, "%s    pub struct %s<%s> { %s }\n", indent, u.Name, strings.Join(gparams, ", "), strings.Join(fields, ", "))
+	}
+	if u.Implements != "" {
+		if len(u.Requires) == 0 {
+			fmt.Fprintf(sb, "%s    impl %s for %s {\n", indent, u.Implements, u.Name)
+		} else {
+			var gparams, gnames []string
+			for i, req := range u.Requires {
+				gparams = append(gparams, fmt.Sprintf("T%d: %s", i, req))
+				gnames = append(gnames, fmt.Sprintf("T%d", i))
+			}
+			fmt.Fprintf(sb, "%s    impl<%s> %s for %s<%s> {\n", indent, strings.Join(gparams, ", "), u.Implements, u.Name, strings.Join(gnames, ", "))
+		}
+		for _, fn := range up.Fns {
+			emitRustFn(sb, cp, u, fn, indent+"        ")
+		}
+		fmt.Fprintf(sb, "%s    }\n", indent)
+	}
+	fmt.Fprintf(sb, "%s}\n\n", indent)
+}
+    </with>
+  </replace>
+
+  <!-- 10. WITgen backend: map foreign/capability contracts to WASI Preview 2 `import` interfaces -->
+  <replace path="pkg/targets/witgen/witgen.go">
+    <search>
+	if cp.Project.World != nil {
+		w := cp.Project.World
+		fmt.Fprintf(&sb, "/// %s\nworld %s {\n", w.Summary, toKebab(w.Name))
+		exported := make(map[string]bool)
+		for _, b := range w.Bindings {
+			if b.ContractName != "" && !exported[b.ContractName] {
+				fmt.Fprintf(&sb, "  export %s;\n", toKebab(b.ContractName))
+				exported[b.ContractName] = true
+			}
+		}
+		sb.WriteString("}\n")
+	}
+    </search>
+    <with>
+	if cp.Project.World != nil {
+		w := cp.Project.World
+		fmt.Fprintf(&sb, "/// %s\nworld %s {\n", w.Summary, toKebab(w.Name))
+		imported := make(map[string]bool)
+		fkeys := make([]string, 0, len(cp.ForeignContracts))
+		for k := range cp.ForeignContracts {
+			fkeys = append(fkeys, k)
+		}
+		sort.Strings(fkeys)
+		for _, fk := range fkeys {
+			fi := cp.ForeignContracts[fk]
+			if imported[fi.Contract] {
+				continue
+			}
+			imported[fi.Contract] = true
+			if fi.Config.WIT.Package != "" {
+				fmt.Fprintf(&sb, "  import %s/%s;\n", fi.Config.WIT.Package, toKebab(fi.Contract))
+			} else {
+				fmt.Fprintf(&sb, "  import %s;\n", toKebab(fi.Contract))
+			}
+		}
+		exported := make(map[string]bool)
+		for _, b := range w.Bindings {
+			if b.ContractName != "" && !exported[b.ContractName] && !imported[b.ContractName] {
+				fmt.Fprintf(&sb, "  export %s;\n", toKebab(b.ContractName))
+				exported[b.ContractName] = true
+			}
+		}
+		sb.WriteString("}\n")
+	}
+    </with>
+  </replace>
+
+  <!-- 11. CLI integration: compile/link foreign C11 shims and display dep counts -->
+  <replace path="editors/ube/main.go">
+    <search>
+	info := fmt.Sprintf("%d contract(s), %d unit(s)", len(cp.Contracts), len(proj.Units))
+	if proj.World != nil {
+		info += fmt.Sprintf(", world %s", proj.World.Name)
+	}
+	fmt.Printf("%s %s\n", cPurple("checked"), cWhite(info))
+    </search>
+    <with>
+	info := fmt.Sprintf("%d contract(s), %d unit(s)", len(cp.Contracts), len(proj.Units))
+	if len(proj.Dependencies) > 0 {
+		info += fmt.Sprintf(", %d dep(s)", len(proj.Dependencies))
+	}
+	if len(cp.ForeignContracts) > 0 {
+		info += fmt.Sprintf(", %d foreign", len(cp.ForeignContracts))
+	}
+	if proj.World != nil {
+		info += fmt.Sprintf(", world %s", proj.World.Name)
+	}
+	fmt.Printf("%s %s\n", cPurple("checked"), cWhite(info))
+    </with>
+  </replace>
+
+  <replace path="editors/ube/main.go">
+    <search>
+	cFile := filepath.Join(tmpDir, cOut.SourceName)
+	if err := os.WriteFile(cFile, []byte(cOut.SourceCode), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	bin := *outPath
+	if bin == "" {
+		if execute {
+			bin = filepath.Join(tmpDir, "ube_bin")
+		} else {
+			bin = "ube_out"
+		}
+	}
+
+	cc := findCC()
+	fmt.Printf("%s %s %s\n", cPurple("compiling"), cWhite(target), cDim("("+cc+")"))
+	ccArgs := []string{"-std=c11", "-o", bin, cFile}
+	if *release {
+		ccArgs = append([]string{"-O2"}, ccArgs...)
+	}
+	cmd := exec.Command(cc, ccArgs...)
+    </search>
+    <with>
+	cFile := filepath.Join(tmpDir, cOut.SourceName)
+	if err := os.WriteFile(cFile, []byte(cOut.SourceCode), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	if len(cOut.ForeignCDeps) > 0 && cOut.TypesHeader != "" {
+		typesFile := filepath.Join(tmpDir, "ube_types.h")
+		if err := os.WriteFile(typesFile, []byte(cOut.TypesHeader), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	bin := *outPath
+	if bin == "" {
+		if execute {
+			bin = filepath.Join(tmpDir, "ube_bin")
+		} else {
+			bin = "ube_out"
+		}
+	}
+
+	cc := findCC()
+	fmt.Printf("%s %s %s\n", cPurple("compiling"), cWhite(target), cDim("("+cc+")"))
+	ccArgs := []string{"-std=c11", "-I" + tmpDir, "-o", bin, cFile}
+	var ldFlags []string
+	for _, fd := range cOut.ForeignCDeps {
+		ccArgs = append(ccArgs, fd.Shim.CFlags...)
+		for _, src := range fd.Shim.Sources {
+			p := src
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(fd.RootDir, p)
+			}
+			ccArgs = append(ccArgs, p)
+		}
+		ldFlags = append(ldFlags, fd.Shim.LDFlags...)
+	}
+	ccArgs = append(ccArgs, ldFlags...)
+	if *release {
+		ccArgs = append([]string{"-O2"}, ccArgs...)
+	}
+	cmd := exec.Command(cc, ccArgs...)
+    </with>
+  </replace>
+
+  <!-- 12. VS Code syntax highlighting: add `use` and `export` -->
+  <replace path="editors/vscode-ube-native/syntaxes/ube.tmLanguage.json">
+    <search>
+        { "name": "keyword.declaration.ube", "match": "\\b(world|contract|unit|implements|requires|needs|struct|enum|fn|let|verify)\\b" },
+    </search>
+    <with>
+        { "name": "keyword.declaration.ube", "match": "\\b(world|contract|unit|implements|requires|needs|use|export|struct|enum|fn|let|verify)\\b" },
+    </with>
+  </replace>
+
+  <!-- 13. End-to-end test suite for manifest, pure/contract-only/foreign libraries, encapsulation, and codegen -->
+  <file path="pkg/libraries_test.go">
+package pkg_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ube-lang/ube-native/pkg/loader"
+	"github.com/ube-lang/ube-native/pkg/manifest"
+	"github.com/ube-lang/ube-native/pkg/mapir"
+	"github.com/ube-lang/ube-native/pkg/targets/nativec"
+	"github.com/ube-lang/ube-native/pkg/targets/rustgen"
+	"github.com/ube-lang/ube-native/pkg/targets/witgen"
+	"github.com/ube-lang/ube-native/pkg/typecheck"
+)
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManifestParse(t *testing.T) {
+	src := `
+[package]
+name = "shop"
+version = "0.1.0"
+
+[dependencies]
+money = { path = "../libs/money" }
+http  = { version = "0.2.0", source = "registry" }
+
+[foreign.nativec]
+sources = ["native/shim.c"]
+cflags  = ["-O2"]
+ldflags = ["-lm"]
+
+[foreign.rustgen]
+crate  = "my_shim"
+module = "ffi"
+
+[foreign.witgen]
+package = "wasi:io@0.2.0"
+import  = true
+`
+	m, err := manifest.Parse("ube.toml", src)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if m.Name != "shop" || m.Version != "0.1.0" {
+		t.Fatalf("unexpected package header: %+v", m)
+	}
+	if m.Dependencies["money"].Path != "../libs/money" {
+		t.Fatalf("unexpected money dep: %+v", m.Dependencies["money"])
+	}
+	if m.Dependencies["http"].Source != "registry" || m.Dependencies["http"].Version != "0.2.0" {
+		t.Fatalf("unexpected http dep: %+v", m.Dependencies["http"])
+	}
+	if !m.Foreign.HasAny() || len(m.Foreign.NativeC.Sources) != 1 || !m.Foreign.WIT.Import {
+		t.Fatalf("unexpected foreign config: %+v", m.Foreign)
+	}
+}
+
+func TestPureLibraryEncapsulationAndNativeC(t *testing.T) {
+	tmp := t.TempDir()
+	libDir := filepath.Join(tmp, "libs", "money")
+	appDir := filepath.Join(tmp, "app")
+
+	// Category 1: Pure Ube library with internal private contract & unit.
+	writeFile(t, filepath.Join(libDir, "ube.toml"), `
+[package]
+name = "money"
+version = "0.1.0"
+`)
+	writeFile(t, filepath.Join(libDir, "world.ube"), `
+world MoneyLib {
+    summary "Exact fixed-point money arithmetic."
+    export contract Money
+    export unit DecimalMoney
+
+    unit BankersRound implements RoundingHelper
+    unit DecimalMoney implements Money needs { RoundingHelper: BankersRound }
+}
+`)
+	writeFile(t, filepath.Join(libDir, "contracts", "money.ube"), `
+contract Money {
+    summary "Public money scaling contract."
+    fn scale_cents(amount: i64, pct: i64) -> i64 {
+        intent "Scale cents by percentage using internal rounding helper."
+        require amount >= 0 "amount must be non-negative"
+        ensure  result >= 0 "scaled amount must be non-negative"
+        uses    pure
+    }
+}
+`)
+	writeFile(t, filepath.Join(libDir, "contracts", "internal_round.ube"), `
+contract RoundingHelper {
+    summary "Private rounding helper contract."
+    fn round_div(num: i64, den: i64) -> i64 {
+        intent "Divide with integer rounding."
+        require den > 0 "denominator must be positive"
+        uses    pure
+    }
+}
+`)
+	writeFile(t, filepath.Join(libDir, "units", "bankers_round.ube"), `
+unit BankersRound {
+    summary "Private integer rounding implementation."
+    implements RoundingHelper
+}
+fn round_div(num: i64, den: i64) -> i64 {
+    intent "Compute num / den."
+    uses pure
+    entry div
+    step div "Divide numerator by denominator" (num: i64, den: i64) {
+        done num / den
+    }
+}
+`)
+	writeFile(t, filepath.Join(libDir, "units", "decimal_money.ube"), `
+unit DecimalMoney {
+    summary "Default Money implementation using private RoundingHelper."
+    implements Money
+    requires RoundingHelper
+}
+fn scale_cents(amount: i64, pct: i64) -> i64 {
+    intent "Scale cents by pct."
+    uses pure
+    entry calc
+    step calc "Call internal RoundingHelper" (amount: i64, pct: i64) {
+        done call RoundingHelper::round_div(amount * pct, 100)
+    }
+}
+`)
+
+	// Consumer app using `money` library across the wall.
+	writeFile(t, filepath.Join(appDir, "ube.toml"), `
+[package]
+name = "shop"
+version = "0.1.0"
+
+[dependencies]
+money = { path = "../libs/money" }
+`)
+	writeFile(t, filepath.Join(appDir, "world.ube"), `
+world Shop {
+    summary "Shop billing application."
+    use money as cash
+
+    unit Checkout implements Billing needs {
+        Money: cash::DecimalMoney,
+    }
+    entry Checkout::fee
+}
+`)
+	writeFile(t, filepath.Join(appDir, "contracts", "billing.ube"), `
+contract Billing {
+    summary "Checkout fee calculation."
+    fn fee(amount: i64) -> i64 {
+        intent "Compute 10% platform fee."
+        uses pure
+    }
+}
+`)
+	writeFile(t, filepath.Join(appDir, "units", "checkout.ube"), `
+unit Checkout {
+    summary "Computes platform fees without importing libraries."
+    implements Billing
+    requires Money
+}
+fn fee(amount: i64) -> i64 {
+    intent "Ask Money contract for 10% of amount."
+    uses pure
+    entry run
+    step run "Delegate to Money wall" (amount: i64) {
+        done call Money::scale_cents(amount, 10)
+    }
+}
+verify "computes 10% fee through library wall" {
+    assert fee(500) == 50 "expected 50 cents fee"
+}
+`)
+
+	proj, err := loader.Load(appDir)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	cp, diags := typecheck.Check(proj)
+	if len(diags) > 0 {
+		t.Fatalf("unexpected diagnostics: %v", diags)
+	}
+
+	// Encapsulation: private RoundingHelper & BankersRound MUST be hidden from mapir & slice.
+	m := mapir.Build(cp)
+	for _, c := range m.Contracts {
+		if c.Name == "RoundingHelper" {
+			t.Fatalf("private contract RoundingHelper leaked into consumer map")
+		}
+	}
+	for _, u := range m.Units {
+		if u.Name == "BankersRound" {
+			t.Fatalf("private unit BankersRound leaked into consumer map")
+		}
+	}
+	slice, err := mapir.SliceForAI(proj, m, "Checkout", "")
+	if err != nil {
+		t.Fatalf("SliceForAI failed: %v", err)
+	}
+	if strings.Contains(slice, "RoundingHelper") || strings.Contains(slice, "DecimalMoney") {
+		t.Fatalf("SliceForAI leaked private helper or dependency unit implementation:\n%s", slice)
+	}
+	if !strings.Contains(slice, "contract Money") {
+		t.Fatalf("SliceForAI missing exported Money contract wall:\n%s", slice)
+	}
+
+	// Verify C11 compilation & execution via cc if available.
+	cc, err := exec.LookPath("cc")
+	if err == nil {
+		cOut := nativec.Emit(cp, nativec.Options{Verify: true})
+		cFile := filepath.Join(tmp, "out.c")
+		binFile := filepath.Join(tmp, "out_bin")
+		writeFile(t, cFile, cOut.SourceCode)
+		if out, err := exec.Command(cc, "-std=c11", "-o", binFile, cFile).CombinedOutput(); err != nil {
+			t.Fatalf("C compile failed: %v\n%s\nCODE:\n%s", err, string(out), cOut.SourceCode)
+		}
+		if out, err := exec.Command(binFile).CombinedOutput(); err != nil {
+			t.Fatalf("verify binary failed: %v\n%s", err, string(out))
+		}
+	}
+
+	// Verify private access is rejected.
+	badUnit := filepath.Join(appDir, "units", "checkout.ube")
+	writeFile(t, badUnit, `
+unit Checkout {
+    summary "Tries to reach private contract."
+    implements Billing
+    requires RoundingHelper
+}
+fn fee(amount: i64) -> i64 {
+    intent "Should fail."
+    uses pure
+    entry run
+    step run "Call private contract" (amount: i64) {
+        done call RoundingHelper::round_div(amount, 2)
+    }
+}
+`)
+	badProj, err := loader.Load(appDir)
+	if err != nil {
+		t.Fatalf("unexpected load error: %v", err)
+	}
+	_, badDiags := typecheck.Check(badProj)
+	if len(badDiags) == 0 {
+		t.Fatalf("expected diagnostic when referencing private contract RoundingHelper")
+	}
+	foundPrivate := false
+	for _, d := range badDiags {
+		if strings.Contains(d.Message, "private") {
+			foundPrivate = true
+		}
+	}
+	if !foundPrivate {
+		t.Fatalf("expected private contract diagnostic, got: %v", badDiags)
+	}
+}
+
+func TestForeignLibraryAllBackends(t *testing.T) {
+	tmp := t.TempDir()
+	clockDir := filepath.Join(tmp, "libs", "clock")
+	appDir := filepath.Join(tmp, "app")
+
+	// Category 3: Foreign / capability library (contract-only + native C11 shim + Rust/WIT metadata).
+	writeFile(t, filepath.Join(clockDir, "ube.toml"), `
+[package]
+name = "clock"
+version = "0.1.0"
+
+[foreign.nativec]
+sources = ["native/clock.c"]
+
+[foreign.rustgen]
+crate  = "host_clock"
+module = "shim"
+
+[foreign.witgen]
+package = "wasi:clocks@0.2.0"
+import  = true
+`)
+	writeFile(t, filepath.Join(clockDir, "contracts", "clock.ube"), `
+contract Clock {
+    summary "Monotonic clock host capability."
+    fn add_ms(base: i64, delta: i64) -> i64 {
+        intent "Add non-negative delta ms to base timestamp."
+        require delta >= 0 "delta must be non-negative"
+        ensure  result >= base "clock must be monotonic"
+        uses    clock
+    }
+}
+`)
+	writeFile(t, filepath.Join(clockDir, "native", "clock.c"), `
+#include <stdint.h>
+int64_t ube_foreign_clock_Clock_add_ms(int64_t base, int64_t delta) {
+    return base + delta;
+}
+`)
+
+	writeFile(t, filepath.Join(appDir, "ube.toml"), `
+[package]
+name = "timer_app"
+version = "0.1.0"
+
+[dependencies]
+clock = { path = "../libs/clock" }
+`)
+	writeFile(t, filepath.Join(appDir, "world.ube"), `
+world TimerApp {
+    summary "Uses foreign Clock capability."
+    use clock
+
+    unit Timer implements TimerAPI needs {
+        Clock: clock::Clock,
+    }
+    entry Timer::advance
+}
+`)
+	writeFile(t, filepath.Join(appDir, "contracts", "timer.ube"), `
+contract TimerAPI {
+    summary "Timer advancement API."
+    fn advance(base: i64) -> i64 {
+        intent "Advance timer by 25ms."
+        uses clock
+    }
+}
+`)
+	writeFile(t, filepath.Join(appDir, "units", "timer.ube"), `
+unit Timer {
+    summary "Advances timers through Clock contract."
+    implements TimerAPI
+    requires Clock
+}
+fn advance(base: i64) -> i64 {
+    intent "Advance base by 25ms."
+    uses clock
+    entry step1
+    step step1 "Call foreign Clock capability" (base: i64) {
+        done call Clock::add_ms(base, 25)
+    }
+}
+verify "calls C11 foreign shim through trapped contract vtable" {
+    assert advance(100) == 125 "expected 125"
+}
+`)
+
+	proj, err := loader.Load(appDir)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	cp, diags := typecheck.Check(proj)
+	if len(diags) > 0 {
+		t.Fatalf("unexpected diagnostics: %v", diags)
+	}
+
+	// WIT backend maps foreign contract to WASI Preview 2 import.
+	wit := witgen.Emit(cp)
+	if !strings.Contains(wit, "import wasi:clocks@0.2.0/clock;") {
+		t.Fatalf("expected WASI Preview 2 import in WIT output:\n%s", wit)
+	}
+
+	// Rust backend generates isolated foreign adapter wrapper struct with debug_assert!.
+	rs := rustgen.Emit(cp)
+	if !strings.Contains(rs, "pub struct ClockForeign;") || !strings.Contains(rs, "host_clock::shim::add_ms") {
+		t.Fatalf("expected Rust foreign wrapper in rustgen output:\n%s", rs)
+	}
+
+	// NativeC backend compiles and links shim with require/ensure wrapper traps.
+	cc, err := exec.LookPath("cc")
+	if err == nil {
+		cOut := nativec.Emit(cp, nativec.Options{Verify: true})
+		cFile := filepath.Join(tmp, "out.c")
+		hFile := filepath.Join(tmp, "ube_types.h")
+		binFile := filepath.Join(tmp, "out_bin")
+		writeFile(t, cFile, cOut.SourceCode)
+		writeFile(t, hFile, cOut.TypesHeader)
+		args := []string{"-std=c11", "-I" + tmp, "-o", binFile, cFile, filepath.Join(clockDir, "native", "clock.c")}
+		if out, err := exec.Command(cc, args...).CombinedOutput(); err != nil {
+			t.Fatalf("C compile with foreign shim failed: %v\n%s\nCODE:\n%s", err, string(out), cOut.SourceCode)
+		}
+		if out, err := exec.Command(binFile).CombinedOutput(); err != nil {
+			t.Fatalf("verify binary failed: %v\n%s", err, string(out))
+		}
+	}
+}
+  </file>
+</patch>

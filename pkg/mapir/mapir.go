@@ -25,9 +25,21 @@ type WorldInfo struct {
 	Summary       string        `json:"summary"`
 	Tags          []string      `json:"tags,omitempty"`
 	File          string        `json:"file"`
+	Uses          []UseInfo     `json:"uses,omitempty"`
+	Exports       []ExportInfo  `json:"exports,omitempty"`
 	EntryContract string        `json:"entry_contract,omitempty"`
 	EntryFn       string        `json:"entry_fn,omitempty"`
 	Bindings      []BindingInfo `json:"bindings"`
+}
+
+type UseInfo struct {
+	Package string `json:"package"`
+	Alias   string `json:"alias,omitempty"`
+}
+
+type ExportInfo struct {
+	Kind string `json:"kind"`
+	Name string `json:"name"`
 }
 
 type BindingInfo struct {
@@ -37,12 +49,14 @@ type BindingInfo struct {
 }
 
 type ContractInfo struct {
-	Name    string           `json:"name"`
-	Summary string           `json:"summary"`
-	Tags    []string         `json:"tags,omitempty"`
-	File    string           `json:"file"`
-	Types   []string         `json:"types,omitempty"`
-	Fns     []ContractFnInfo `json:"fns"`
+	Name      string           `json:"name"`
+	Package   string           `json:"package,omitempty"`
+	IsForeign bool             `json:"is_foreign,omitempty"`
+	Summary   string           `json:"summary"`
+	Tags      []string         `json:"tags,omitempty"`
+	File      string           `json:"file"`
+	Types     []string         `json:"types,omitempty"`
+	Fns       []ContractFnInfo `json:"fns"`
 }
 
 type ContractFnInfo struct {
@@ -58,6 +72,7 @@ type ContractFnInfo struct {
 
 type UnitInfo struct {
 	Name       string       `json:"name"`
+	Package    string       `json:"package,omitempty"`
 	Summary    string       `json:"summary"`
 	Tags       []string     `json:"tags,omitempty"`
 	File       string       `json:"file"`
@@ -137,12 +152,26 @@ func Build(cp *typecheck.CheckedProject) *Map {
 			EntryContract: w.EntryContract,
 			EntryFn:       w.EntryFn,
 		}
+		for _, u := range w.Uses {
+			ui := UseInfo{Package: u.Package}
+			if u.Alias != u.Package {
+				ui.Alias = u.Alias
+			}
+			wi.Uses = append(wi.Uses, ui)
+		}
+		for _, e := range w.Exports {
+			wi.Exports = append(wi.Exports, ExportInfo{Kind: e.Kind, Name: e.Name})
+		}
 		for _, b := range w.Bindings {
 			bi := BindingInfo{Unit: b.UnitName, Contract: b.ContractName}
 			if len(b.Needs) > 0 {
 				bi.Needs = make(map[string]string)
 				for _, n := range b.Needs {
-					bi.Needs[n.Contract] = n.TargetUnit
+					if n.TargetPackage != "" {
+						bi.Needs[n.Contract] = n.TargetPackage + "::" + n.TargetUnit
+					} else {
+						bi.Needs[n.Contract] = n.TargetUnit
+					}
 				}
 			}
 			wi.Bindings = append(wi.Bindings, bi)
@@ -150,18 +179,20 @@ func Build(cp *typecheck.CheckedProject) *Map {
 		m.World = wi
 	}
 
-	cnames := make([]string, 0, len(proj.Contracts))
-	for n := range proj.Contracts {
-		cnames = append(cnames, n)
-	}
-	sort.Strings(cnames)
-	for _, n := range cnames {
-		c := proj.Contracts[n]
+	appendContract := func(owner *typecheck.CheckedProject, cn string, pkgAlias string) {
+		c := owner.Project.Contracts[cn]
+		fkey := cn
+		if owner.PkgKey != "" {
+			fkey = owner.PkgKey + "::" + cn
+		}
+		_, isForeign := owner.ForeignContracts[fkey]
 		ci := ContractInfo{
-			Name:    c.Name,
-			Summary: c.Summary,
-			Tags:    c.Tags,
-			File:    proj.ContractPrograms[n].File,
+			Name:      c.Name,
+			Package:   pkgAlias,
+			IsForeign: isForeign,
+			Summary:   c.Summary,
+			Tags:      c.Tags,
+			File:      owner.Project.ContractPrograms[cn].File,
 		}
 		for _, s := range c.Structs {
 			ci.Types = append(ci.Types, "struct "+s.Name)
@@ -201,16 +232,12 @@ func Build(cp *typecheck.CheckedProject) *Map {
 		m.Contracts = append(m.Contracts, ci)
 	}
 
-	unames := make([]string, 0, len(proj.Units))
-	for n := range proj.Units {
-		unames = append(unames, n)
-	}
-	sort.Strings(unames)
-	for _, n := range unames {
-		u := proj.Units[n]
-		up := proj.UnitPrograms[n]
+	appendUnit := func(owner *typecheck.CheckedProject, un string, pkgAlias string) {
+		u := owner.Project.Units[un]
+		up := owner.Project.UnitPrograms[un]
 		ui := UnitInfo{
 			Name:       u.Name,
+			Package:    pkgAlias,
 			Summary:    u.Summary,
 			Tags:       u.Tags,
 			File:       up.File,
@@ -258,6 +285,59 @@ func Build(cp *typecheck.CheckedProject) *Map {
 			})
 		}
 		m.Units = append(m.Units, ui)
+	}
+
+	cnames := make([]string, 0, len(proj.Contracts))
+	for n := range proj.Contracts {
+		cnames = append(cnames, n)
+	}
+	sort.Strings(cnames)
+	for _, n := range cnames {
+		appendContract(cp, n, "")
+	}
+
+	unames := make([]string, 0, len(proj.Units))
+	for n := range proj.Units {
+		unames = append(unames, n)
+	}
+	sort.Strings(unames)
+	for _, n := range unames {
+		appendUnit(cp, n, "")
+	}
+
+	// Include ONLY explicitly exported contracts & units from `use`d libraries.
+	// Internal helper contracts and units stay private and invisible.
+	aliases := make([]string, 0, len(cp.UseAliases))
+	for a := range cp.UseAliases {
+		aliases = append(aliases, a)
+	}
+	sort.Strings(aliases)
+	for _, alias := range aliases {
+		depName := cp.UseAliases[alias]
+		depCP := cp.Deps[depName]
+		if depCP == nil {
+			continue
+		}
+		dcNames := make([]string, 0, len(depCP.Project.Contracts))
+		for cn := range depCP.Project.Contracts {
+			if depCP.Project.ExportedContracts[cn] {
+				dcNames = append(dcNames, cn)
+			}
+		}
+		sort.Strings(dcNames)
+		for _, cn := range dcNames {
+			appendContract(depCP, cn, alias)
+		}
+		duNames := make([]string, 0, len(depCP.Project.Units))
+		for un := range depCP.Project.Units {
+			if depCP.Project.ExportedUnits[un] {
+				duNames = append(duNames, un)
+			}
+		}
+		sort.Strings(duNames)
+		for _, un := range duNames {
+			appendUnit(depCP, un, alias)
+		}
 	}
 
 	return m
@@ -428,6 +508,16 @@ func RenderMapASCII(m *Map) string {
 	var sb strings.Builder
 	if m.World != nil {
 		fmt.Fprintf(&sb, "WORLD %s — %s\n", m.World.Name, m.World.Summary)
+		for _, u := range m.World.Uses {
+			if u.Alias != "" {
+				fmt.Fprintf(&sb, "  use: %s as %s\n", u.Package, u.Alias)
+			} else {
+				fmt.Fprintf(&sb, "  use: %s\n", u.Package)
+			}
+		}
+		for _, e := range m.World.Exports {
+			fmt.Fprintf(&sb, "  export: %s %s\n", e.Kind, e.Name)
+		}
 		if m.World.EntryContract != "" {
 			fmt.Fprintf(&sb, "  entry: %s::%s\n", m.World.EntryContract, m.World.EntryFn)
 		}
@@ -439,14 +529,26 @@ func RenderMapASCII(m *Map) string {
 		if len(c.Tags) > 0 {
 			tags = " " + strings.Join(c.Tags, " ")
 		}
-		fmt.Fprintf(&sb, "  [contract] %s%s — %s\n", c.Name, tags, c.Summary)
+		displayName := c.Name
+		if c.Package != "" {
+			displayName = c.Package + "::" + c.Name
+		}
+		kind := "[contract]"
+		if c.IsForeign {
+			kind = "[foreign contract]"
+		}
+		fmt.Fprintf(&sb, "  %s %s%s — %s\n", kind, displayName, tags, c.Summary)
 		for _, fn := range c.Fns {
 			fmt.Fprintf(&sb, "      fn %s -> %s  [uses: %s]\n", fn.Name, fn.ReturnType, strings.Join(fn.Uses, ", "))
 		}
 	}
 	sb.WriteString("\nUNITS (one file = one logic unit)\n")
 	for _, u := range m.Units {
-		fmt.Fprintf(&sb, "  [unit] %s  implements %s", u.Name, u.Implements)
+		displayName := u.Name
+		if u.Package != "" {
+			displayName = u.Package + "::" + u.Name
+		}
+		fmt.Fprintf(&sb, "  [unit] %s  implements %s", displayName, u.Implements)
 		if len(u.Requires) > 0 {
 			fmt.Fprintf(&sb, "  requires [%s]", strings.Join(u.Requires, ", "))
 		}
@@ -593,15 +695,27 @@ func SliceForAI(proj *ast.Project, m *Map, unitName, stepFilter string) (string,
 	}
 	sort.Strings(cnames)
 	for _, cn := range cnames {
-		cp, exists := proj.ContractPrograms[cn]
+		cprog, exists := proj.ContractPrograms[cn]
+		label := cn
+		if !exists {
+			// Fall back ONLY to explicitly exported contracts from `use`d libraries.
+			for _, ci := range m.Contracts {
+				if ci.Name == cn && ci.Package != "" {
+					cprog = &ast.Program{File: ci.File}
+					label = ci.Package + "::" + cn
+					exists = true
+					break
+				}
+			}
+		}
 		if !exists {
 			continue
 		}
-		raw, err := os.ReadFile(cp.File)
+		raw, err := os.ReadFile(cprog.File)
 		if err != nil {
 			return "", err
 		}
-		fmt.Fprintf(&sb, "## CONTRACT %s (%s)\n```ube\n%s\n```\n\n", cn, cp.File, strings.TrimSpace(string(raw)))
+		fmt.Fprintf(&sb, "## CONTRACT %s (%s)\n```ube\n%s\n```\n\n", label, cprog.File, strings.TrimSpace(string(raw)))
 	}
 
 	rawUnit, err := os.ReadFile(up.File)

@@ -34,16 +34,82 @@ func (l LoanKind) String() string {
 	}
 }
 
-// Project represents a loaded Ube 0.0.1-alpha project anchored by a world file.
+// Project represents a loaded Ube 0.0.1-alpha project (app or library).
 type Project struct {
-	RootDir          string
-	WorldFile        string
-	World            *WorldDecl
-	Contracts        map[string]*ContractDecl
-	Units            map[string]*UnitDecl
-	Programs         []*Program
-	ContractPrograms map[string]*Program
-	UnitPrograms     map[string]*Program
+	RootDir           string
+	WorldFile         string
+	World             *WorldDecl
+	Contracts         map[string]*ContractDecl
+	Units             map[string]*UnitDecl
+	Programs          []*Program
+	ContractPrograms  map[string]*Program
+	UnitPrograms      map[string]*Program
+	Manifest          *PackageManifest
+	PackageName       string
+	Dependencies      map[string]*Project // keyed by manifest dependency name
+	IsLibrary         bool
+	IsForeign         bool
+	ExportedContracts map[string]bool
+	ExportedUnits     map[string]bool
+}
+
+// PackageManifest represents a parsed ube.toml package manifest.
+type PackageManifest struct {
+	Name         string
+	Version      string
+	Dependencies map[string]DependencySpec
+	Foreign      ForeignConfig
+}
+
+// DependencySpec describes a single entry under [dependencies] in ube.toml.
+type DependencySpec struct {
+	Name    string
+	Path    string
+	Version string
+	Source  string
+}
+
+// ForeignConfig declares target-specific backend adapters for a capability/foreign library.
+type ForeignConfig struct {
+	NativeC NativeCShim
+	Rust    RustShim
+	WIT     WitShim
+}
+
+func (f ForeignConfig) HasAny() bool {
+	return len(f.NativeC.Sources) > 0 || f.NativeC.Header != "" ||
+		f.Rust.Crate != "" || f.Rust.Path != "" || f.Rust.Module != "" ||
+		f.WIT.Package != "" || f.WIT.Import
+}
+
+// NativeCShim configures C11 shim compilation/linking for the nativec backend.
+type NativeCShim struct {
+	Sources []string
+	CFlags  []string
+	LDFlags []string
+	Header  string
+}
+
+// RustShim configures Rust crate/module delegation for the rustgen backend.
+type RustShim struct {
+	Crate  string
+	Path   string
+	Module string
+}
+
+// WitShim configures WASI Preview 2 import generation for the witgen backend.
+type WitShim struct {
+	Package string
+	Import  bool
+}
+
+// ForeignContractInfo tracks a contract backed by a target-specific foreign adapter.
+type ForeignContractInfo struct {
+	PkgKey   string // dependency package key ("" for root)
+	Alias    string // world alias ("" for root)
+	Contract string
+	Config   ForeignConfig
+	RootDir  string
 }
 
 // Program is the AST of a single .ube file.
@@ -89,6 +155,8 @@ type WorldDecl struct {
 	Name          string
 	Summary       string
 	Tags          []string
+	Uses          []WorldUse
+	Exports       []WorldExport
 	Bindings      []WorldBinding
 	EntryContract string
 	EntryFn       string
@@ -98,6 +166,20 @@ type WorldDecl struct {
 func (*WorldDecl) declNode()       {}
 func (d *WorldDecl) GetSpan() Span { return d.Span }
 
+// WorldUse pulls an external library package into the world file (never into units).
+type WorldUse struct {
+	Package string
+	Alias   string
+	Span    Span
+}
+
+// WorldExport exposes a contract or unit across a library's public wall.
+type WorldExport struct {
+	Kind string // "contract" or "unit"
+	Name string
+	Span Span
+}
+
 type WorldBinding struct {
 	UnitName     string
 	ContractName string
@@ -106,9 +188,10 @@ type WorldBinding struct {
 }
 
 type NeedBinding struct {
-	Contract   string
-	TargetUnit string
-	Span       Span
+	Contract      string
+	TargetPackage string // optional alias from `pkg::Unit`
+	TargetUnit    string
+	Span          Span
 }
 
 // ContractDecl defines a formal, sealed boundary between units.
