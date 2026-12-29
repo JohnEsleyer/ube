@@ -19,7 +19,7 @@ A contract-walled, typed-flow programming language built for human clarity in th
 ## Quick Start
 
 ```bash
-go build -o ube ./editors/ube
+go build -o ube ./cmd/ube
 
 ./ube check examples/shop
 ./ube map examples/shop
