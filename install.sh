@@ -7,7 +7,7 @@ BIN_NAME="ube"
 BUILD_OUT="${SCRIPT_DIR}/${BIN_NAME}"
 
 echo "Building ${BIN_NAME}..."
-(cd "${SCRIPT_DIR}" && go build -o "${BUILD_OUT}" ./cmd/ube)
+(cd "${SCRIPT_DIR}" && go build -o "${BUILD_OUT}" ./editors/ube)
 
 echo "Installing to ${INSTALL_DIR}/${BIN_NAME}..."
 if [ -w "${INSTALL_DIR}" ]; then
