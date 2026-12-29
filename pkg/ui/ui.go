@@ -4,39 +4,324 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/ube-lang/ube-native/pkg/ast"
 	"github.com/ube-lang/ube-native/pkg/mapir"
 )
 
+// Options configures the Ube Lens HTTP server and handler.
+type Options struct {
+	Headless bool   // Disable the built-in web UI and serve API routes only.
+	CORS     string // Access-Control-Allow-Origin value (defaults to "*" in headless mode; "none" disables).
+	Addr     string // Listen address for ServeWithOptions.
+}
+
+type apiEndpoint struct {
+	Method      string `json:"method"`
+	Path        string `json:"path"`
+	Query       string `json:"query,omitempty"`
+	Description string `json:"description"`
+}
+
+type apiIndex struct {
+	Name      string        `json:"name"`
+	Version   string        `json:"version"`
+	Headless  bool          `json:"headless"`
+	World     string        `json:"world,omitempty"`
+	Counts    apiCounts     `json:"counts"`
+	Endpoints []apiEndpoint `json:"endpoints"`
+}
+
+type apiCounts struct {
+	Contracts int `json:"contracts"`
+	Units     int `json:"units"`
+}
+
+type sourceResponse struct {
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	Package    string `json:"package,omitempty"`
+	File       string `json:"file"`
+	StartLine  int    `json:"start_line"`
+	EndLine    int    `json:"end_line"`
+	TotalLines int    `json:"total_lines"`
+	Language   string `json:"language"`
+	Code       string `json:"code"`
+}
+
+type sliceResponse struct {
+	Unit    string `json:"unit"`
+	Step    string `json:"step,omitempty"`
+	Content string `json:"content"`
+}
+
+type storyResponse struct {
+	Unit          string `json:"unit,omitempty"`
+	Fn            string `json:"fn,omitempty"`
+	WithContracts bool   `json:"with_contracts"`
+	Story         string `json:"story"`
+}
+
+var endpointsCatalog = []apiEndpoint{
+	{Method: "GET", Path: "/api", Description: "API metadata, project counts, and endpoint catalog"},
+	{Method: "GET", Path: "/api/health", Description: "Server health status and mode"},
+	{Method: "GET", Path: "/api/map", Description: "Full Glass-Box IR (*.ubemap.json)"},
+	{Method: "GET", Path: "/api/world", Description: "World declaration, uses, exports, entry, and bindings"},
+	{Method: "GET", Path: "/api/units", Query: "pkg,tag,implements", Description: "List visible units (root + exported dependencies)"},
+	{Method: "GET", Path: "/api/units/{name}", Description: "Single unit by name or pkg::name"},
+	{Method: "GET", Path: "/api/contracts", Query: "pkg,tag,foreign", Description: "List visible contracts (root + exported dependencies)"},
+	{Method: "GET", Path: "/api/contracts/{name}", Description: "Single contract by name or pkg::name"},
+	{Method: "GET", Path: "/api/story", Query: "unit,fn,with_contracts,format=json|text", Description: "Comments-only narrative storyboard"},
+	{Method: "GET", Path: "/api/search", Query: "q,kind", Description: "Search summaries, intents, steps, contracts, units, and #tags"},
+	{Method: "GET", Path: "/api/slice", Query: "unit,step,format=json|text", Description: "Minimal contract-bounded AI context slice"},
+	{Method: "GET", Path: "/api/source", Query: "unit|contract,pkg,line,end,format=json|text", Description: "Source code snippet for a visible unit or contract"},
+}
+
 // Serve launches the embedded Ube Lens web server (single binary, zero deps).
 func Serve(proj *ast.Project, m *mapir.Map, addr string) error {
+	return ServeWithOptions(proj, m, Options{Addr: addr})
+}
+
+// ServeWithOptions launches Ube Lens with configurable headless and CORS options.
+func ServeWithOptions(proj *ast.Project, m *mapir.Map, opts Options) error {
+	addr := opts.Addr
+	if addr == "" {
+		addr = "127.0.0.1:7777"
+	}
+	h := NewHandler(proj, m, opts)
+	corsOrigin := effectiveCORS(opts)
+	if opts.Headless {
+		fmt.Printf("Ube Lens (headless API) listening at http://%s/api\n", addr)
+	} else {
+		fmt.Printf("Ube Lens listening at http://%s\n", addr)
+	}
+	if corsOrigin != "" {
+		fmt.Printf("CORS enabled: Access-Control-Allow-Origin: %s\n", corsOrigin)
+	}
+	return http.ListenAndServe(addr, h)
+}
+
+// NewHandler constructs an http.Handler serving Ube Lens API routes and,
+// when opts.Headless is false, the built-in web explorer UI.
+func NewHandler(proj *ast.Project, m *mapir.Map, opts Options) http.Handler {
 	mux := http.NewServeMux()
+	version := m.Version
+	if version == "" {
+		version = "0.0.1-alpha"
+	}
+
+	writeIndex := func(w http.ResponseWriter) {
+		worldName := ""
+		if m.World != nil {
+			worldName = m.World.Name
+		}
+		writeJSON(w, http.StatusOK, apiIndex{
+			Name:      "Ube Lens API",
+			Version:   version,
+			Headless:  opts.Headless,
+			World:     worldName,
+			Counts:    apiCounts{Contracts: len(m.Contracts), Units: len(m.Units)},
+			Endpoints: endpointsCatalog,
+		})
+	}
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			if opts.Headless {
+				writeJSONError(w, http.StatusNotFound, "built-in UI disabled in headless mode; GET /api for available endpoints")
+				return
+			}
+			http.NotFound(w, r)
+			return
+		}
+		if opts.Headless {
+			writeIndex(w)
+			return
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(indexHTML))
 	})
 
+	mux.HandleFunc("/api", func(w http.ResponseWriter, r *http.Request) {
+		writeIndex(w)
+	})
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/" {
+			writeIndex(w)
+			return
+		}
+		writeJSONError(w, http.StatusNotFound, "unknown API endpoint: "+r.URL.Path)
+	})
+
+	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":   "ok",
+			"version":  version,
+			"headless": opts.Headless,
+		})
+	})
+
 	mux.HandleFunc("/api/map", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(m)
+		writeJSON(w, http.StatusOK, m)
+	})
+
+	mux.HandleFunc("/api/world", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, m.World)
+	})
+
+	handleUnitsList := func(w http.ResponseWriter, r *http.Request) {
+		pkgFilter := strings.TrimSpace(r.URL.Query().Get("pkg"))
+		tagFilter := strings.TrimSpace(r.URL.Query().Get("tag"))
+		implFilter := strings.TrimSpace(r.URL.Query().Get("implements"))
+		out := make([]mapir.UnitInfo, 0, len(m.Units))
+		for _, u := range m.Units {
+			if pkgFilter != "" && !strings.EqualFold(u.Package, pkgFilter) {
+				continue
+			}
+			if implFilter != "" && !strings.EqualFold(u.Implements, implFilter) {
+				continue
+			}
+			if tagFilter != "" && !hasTag(u.Tags, tagFilter) {
+				continue
+			}
+			out = append(out, u)
+		}
+		writeJSON(w, http.StatusOK, out)
+	}
+	mux.HandleFunc("/api/units", handleUnitsList)
+	mux.HandleFunc("/api/units/", func(w http.ResponseWriter, r *http.Request) {
+		raw := strings.TrimPrefix(r.URL.Path, "/api/units/")
+		if raw == "" {
+			handleUnitsList(w, r)
+			return
+		}
+		name, err := url.PathUnescape(raw)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid unit identifier")
+			return
+		}
+		u, ok := findUnit(m, "", name)
+		if !ok {
+			writeJSONError(w, http.StatusNotFound, "unknown unit: "+name)
+			return
+		}
+		writeJSON(w, http.StatusOK, u)
+	})
+
+	handleContractsList := func(w http.ResponseWriter, r *http.Request) {
+		pkgFilter := strings.TrimSpace(r.URL.Query().Get("pkg"))
+		tagFilter := strings.TrimSpace(r.URL.Query().Get("tag"))
+		foreignParam := strings.TrimSpace(r.URL.Query().Get("foreign"))
+		hasForeignFilter := foreignParam != ""
+		wantForeign := false
+		if hasForeignFilter {
+			b, err := strconv.ParseBool(foreignParam)
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, "invalid 'foreign' boolean parameter")
+				return
+			}
+			wantForeign = b
+		}
+		out := make([]mapir.ContractInfo, 0, len(m.Contracts))
+		for _, c := range m.Contracts {
+			if pkgFilter != "" && !strings.EqualFold(c.Package, pkgFilter) {
+				continue
+			}
+			if tagFilter != "" && !hasTag(c.Tags, tagFilter) {
+				continue
+			}
+			if hasForeignFilter && c.IsForeign != wantForeign {
+				continue
+			}
+			out = append(out, c)
+		}
+		writeJSON(w, http.StatusOK, out)
+	}
+	mux.HandleFunc("/api/contracts", handleContractsList)
+	mux.HandleFunc("/api/contracts/", func(w http.ResponseWriter, r *http.Request) {
+		raw := strings.TrimPrefix(r.URL.Path, "/api/contracts/")
+		if raw == "" {
+			handleContractsList(w, r)
+			return
+		}
+		name, err := url.PathUnescape(raw)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid contract identifier")
+			return
+		}
+		c, ok := findContract(m, "", name)
+		if !ok {
+			writeJSONError(w, http.StatusNotFound, "unknown contract: "+name)
+			return
+		}
+		writeJSON(w, http.StatusOK, c)
+	})
+
+	mux.HandleFunc("/api/story", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		unitFilter := strings.TrimSpace(q.Get("unit"))
+		fnFilter := strings.TrimSpace(q.Get("fn"))
+		withContracts := true
+		if wc := strings.TrimSpace(q.Get("with_contracts")); wc != "" {
+			if b, err := strconv.ParseBool(wc); err == nil {
+				withContracts = b
+			} else {
+				writeJSONError(w, http.StatusBadRequest, "invalid 'with_contracts' boolean parameter")
+				return
+			}
+		}
+		story := mapir.RenderStoryASCII(m, unitFilter, fnFilter, withContracts)
+		if strings.EqualFold(q.Get("format"), "json") {
+			writeJSON(w, http.StatusOK, storyResponse{
+				Unit:          unitFilter,
+				Fn:            fnFilter,
+				WithContracts: withContracts,
+				Story:         story,
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(story))
 	})
 
 	mux.HandleFunc("/api/search", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("q")
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(mapir.Search(m, q))
+		kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+		hits := mapir.Search(m, q)
+		if kind != "" {
+			filtered := make([]mapir.SearchHit, 0, len(hits))
+			for _, h := range hits {
+				if strings.EqualFold(h.Kind, kind) {
+					filtered = append(filtered, h)
+				}
+			}
+			hits = filtered
+		}
+		if hits == nil {
+			hits = []mapir.SearchHit{}
+		}
+		writeJSON(w, http.StatusOK, hits)
 	})
 
 	mux.HandleFunc("/api/slice", func(w http.ResponseWriter, r *http.Request) {
-		unit := r.URL.Query().Get("unit")
-		step := r.URL.Query().Get("step")
+		q := r.URL.Query()
+		unit := strings.TrimSpace(q.Get("unit"))
+		step := strings.TrimSpace(q.Get("step"))
 		out, err := mapir.SliceForAI(proj, m, unit, step)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if strings.EqualFold(q.Get("format"), "json") {
+			writeJSON(w, http.StatusOK, sliceResponse{
+				Unit:    unit,
+				Step:    step,
+				Content: out,
+			})
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -44,208 +329,193 @@ func Serve(proj *ast.Project, m *mapir.Map, addr string) error {
 	})
 
 	mux.HandleFunc("/api/source", func(w http.ResponseWriter, r *http.Request) {
-		unit := r.URL.Query().Get("unit")
-		line := r.URL.Query().Get("line")
-		endLine := r.URL.Query().Get("end")
-		up, ok := proj.UnitPrograms[unit]
-		if !ok {
-			http.Error(w, "unknown unit", http.StatusNotFound)
+		q := r.URL.Query()
+		unitName := strings.TrimSpace(q.Get("unit"))
+		contractName := strings.TrimSpace(q.Get("contract"))
+		pkg := strings.TrimSpace(q.Get("pkg"))
+		lineStr := strings.TrimSpace(q.Get("line"))
+		endStr := strings.TrimSpace(q.Get("end"))
+
+		var (
+			kind     string
+			name     string
+			resolved string
+			file     string
+		)
+		// Resolve strictly through mapir.Map so private dependency files stay encapsulated.
+		if contractName != "" {
+			c, ok := findContract(m, pkg, contractName)
+			if !ok {
+				writeJSONError(w, http.StatusNotFound, "unknown contract")
+				return
+			}
+			kind, name, resolved, file = "contract", c.Name, c.Package, c.File
+		} else if unitName != "" {
+			u, ok := findUnit(m, pkg, unitName)
+			if !ok {
+				writeJSONError(w, http.StatusNotFound, "unknown unit")
+				return
+			}
+			kind, name, resolved, file = "unit", u.Name, u.Package, u.File
+		} else {
+			writeJSONError(w, http.StatusBadRequest, "missing 'unit' or 'contract' query parameter")
 			return
 		}
-		raw, err := os.ReadFile(up.File)
+
+		raw, err := os.ReadFile(file)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		lines := strings.Split(string(raw), "\n")
+		total := len(lines)
 		var s, e int
-		_, _ = fmt.Sscanf(line, "%d", &s)
-		_, _ = fmt.Sscanf(endLine, "%d", &e)
+		if lineStr != "" {
+			_, _ = fmt.Sscanf(lineStr, "%d", &s)
+		}
+		if endStr != "" {
+			_, _ = fmt.Sscanf(endStr, "%d", &e)
+		}
 		if s < 1 {
 			s = 1
 		}
-		if e < s || e > len(lines) {
-			e = len(lines)
+		if s > total {
+			s = total
+		}
+		if e < s || e > total {
+			e = total
+		}
+		snippet := ""
+		if total > 0 && s <= e {
+			snippet = strings.Join(lines[s-1:e], "\n")
+		}
+		if strings.EqualFold(q.Get("format"), "json") {
+			writeJSON(w, http.StatusOK, sourceResponse{
+				Kind:       kind,
+				Name:       name,
+				Package:    resolved,
+				File:       file,
+				StartLine:  s,
+				EndLine:    e,
+				TotalLines: total,
+				Language:   "ube",
+				Code:       snippet,
+			})
+			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = w.Write([]byte(strings.Join(lines[s-1:e], "\n")))
+		_, _ = w.Write([]byte(snippet))
 	})
 
-	fmt.Printf("Ube Lens listening at http://%s\n", addr)
-	return http.ListenAndServe(addr, mux)
+	return withCORS(mux, effectiveCORS(opts))
 }
 
-const indexHTML = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Ube Lens — 0.0.1-alpha</title>
-<style>
-  :root { --bg:#0d1117; --panel:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --err:#f85149; }
-  * { box-sizing: border-box; }
-  body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--fg); display:flex; flex-direction:column; height:100vh; }
-  header { display:flex; align-items:center; gap:12px; padding:10px 16px; border-bottom:1px solid var(--border); background:var(--panel); }
-  header h1 { margin:0; font-size:15px; font-weight:600; color:var(--accent); }
-  header input { flex:1; max-width:420px; background:var(--bg); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:6px 10px; font-size:13px; }
-  .layout { display:grid; grid-template-columns: 280px 1fr 320px; flex:1; overflow:hidden; }
-  .col { overflow:auto; padding:14px; border-right:1px solid var(--border); }
-  .col:last-child { border-right:none; }
-  h2 { font-size:12px; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); margin:0 0 10px; }
-  .card { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:10px; cursor:pointer; }
-  .card:hover, .card.active { border-color:var(--accent); }
-  .tag { display:inline-block; font-size:11px; padding:1px 6px; border-radius:10px; background:#1f2937; color:var(--accent); margin-right:4px; }
-  .pure { color:var(--ok); }
-  .step-card { background:var(--panel); border:1px solid var(--border); border-left:3px solid var(--accent); border-radius:6px; padding:10px 12px; margin-bottom:8px; }
-  .step-head { display:flex; justify-content:space-between; align-items:center; gap:8px; }
-  .btn { background:#21262d; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:3px 8px; font-size:12px; cursor:pointer; }
-  .btn:hover { border-color:var(--accent); }
-  pre { background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:10px; overflow:auto; font-size:12px; margin:8px 0 0; }
-  .edge { font-size:12px; color:var(--muted); margin-top:4px; }
-  .muted { color:var(--muted); font-size:12px; }
-</style>
-</head>
-<body>
-<header>
-  <h1>Ube Lens <span class="muted">0.0.1-alpha</span></h1>
-  <input id="search" placeholder="Search narratives, #tags, units, contracts..." />
-  <button class="btn" id="copySlice">Slice for AI</button>
-</header>
-<div class="layout">
-  <div class="col">
-    <h2>World & Units</h2>
-    <div id="unitList"></div>
-    <h2 style="margin-top:16px">Contracts</h2>
-    <div id="contractList"></div>
-  </div>
-  <div class="col">
-    <h2 id="centerTitle">Storyboard (Comments-Only View)</h2>
-    <div id="storyboard"></div>
-  </div>
-  <div class="col">
-    <h2>Contract Inspector</h2>
-    <div id="inspector"><p class="muted">Select a unit or contract to inspect its wall, preconditions, postconditions, and capabilities.</p></div>
-  </div>
-</div>
-<script>
-let MAP = null, ACTIVE_UNIT = null;
-async function init() {
-  const res = await fetch('/api/map');
-  MAP = await res.json();
-  renderSidebar();
-  if (MAP.units && MAP.units.length) selectUnit(MAP.units[0].name);
+func effectiveCORS(opts Options) string {
+	v := strings.TrimSpace(opts.CORS)
+	if strings.EqualFold(v, "none") || strings.EqualFold(v, "off") {
+		return ""
+	}
+	if v != "" {
+		return v
+	}
+	if opts.Headless {
+		return "*"
+	}
+	return ""
 }
-function renderSidebar() {
-  const ul = document.getElementById('unitList');
-  ul.innerHTML = '';
-  (MAP.units || []).forEach(u => {
-    const d = document.createElement('div');
-    d.className = 'card' + (ACTIVE_UNIT === u.name ? ' active' : '');
-    d.innerHTML = '<strong>' + u.name + '</strong><div class="muted">' + u.summary + '</div>' +
-      '<div style="margin-top:6px"><span class="tag">' + (u.implements || 'unit') + '</span>' +
-      (u.tags || []).map(t => '<span class="tag">' + t + '</span>').join('') + '</div>';
-    d.onclick = () => selectUnit(u.name);
-    ul.appendChild(d);
-  });
-  const cl = document.getElementById('contractList');
-  cl.innerHTML = '';
-  (MAP.contracts || []).forEach(c => {
-    const d = document.createElement('div');
-    d.className = 'card';
-    d.innerHTML = '<strong>' + c.name + '</strong><div class="muted">' + c.summary + '</div>';
-    d.onclick = () => showContract(c);
-    cl.appendChild(d);
-  });
+
+func withCORS(next http.Handler, origin string) http.Handler {
+	if origin == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept")
+		if origin != "*" {
+			w.Header().Set("Vary", "Origin")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
-function selectUnit(name) {
-  ACTIVE_UNIT = name;
-  renderSidebar();
-  const u = (MAP.units || []).find(x => x.name === name);
-  if (!u) return;
-  document.getElementById('centerTitle').textContent = u.name + ' — Storyboard (Comments-Only)';
-  const sb = document.getElementById('storyboard');
-  sb.innerHTML = '<p class="muted">' + u.summary + '</p>';
-  (u.fns || []).forEach(fn => {
-    const h = document.createElement('div');
-    h.innerHTML = '<h3 style="margin:12px 0 6px;font-size:14px">fn ' + fn.name + ' → ' + fn.return_type +
-      ' <span class="tag pure">uses ' + (fn.uses || ['pure']).join(', ') + '</span></h3>' +
-      '<p class="muted" style="margin:0 0 8px">' + fn.intent + '</p>';
-    sb.appendChild(h);
-    (fn.steps || []).forEach(st => {
-      const card = document.createElement('div');
-      card.className = 'step-card';
-      const head = document.createElement('div');
-      head.className = 'step-head';
-      head.innerHTML = '<div><strong>' + st.id + '</strong> — ' + st.summary + '</div>';
-      const btn = document.createElement('button');
-      btn.className = 'btn';
-      btn.textContent = '</>';
-      const codeBox = document.createElement('pre');
-      codeBox.style.display = 'none';
-      btn.onclick = async () => {
-        if (codeBox.style.display === 'none') {
-          const r = await fetch('/api/source?unit=' + encodeURIComponent(u.name) + '&line=' + st.line + '&end=' + st.end_line);
-          codeBox.textContent = await r.text();
-          codeBox.style.display = 'block';
-        } else {
-          codeBox.style.display = 'none';
-        }
-      };
-      head.appendChild(btn);
-      card.appendChild(head);
-      if (st.contract_calls && st.contract_calls.length) {
-        const cc = document.createElement('div');
-        cc.className = 'edge';
-        cc.textContent = 'calls wall: ' + st.contract_calls.join(', ');
-        card.appendChild(cc);
-      }
-      if (st.edges && st.edges.length) {
-        const ed = document.createElement('div');
-        ed.className = 'edge';
-        ed.textContent = 'edges: ' + st.edges.map(e => e.kind + ' → ' + e.target).join(' | ');
-        card.appendChild(ed);
-      }
-      card.appendChild(codeBox);
-      sb.appendChild(card);
-    });
-  });
-  const c = (MAP.contracts || []).find(x => x.name === u.implements);
-  if (c) showContract(c);
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
 }
-function showContract(c) {
-  const ins = document.getElementById('inspector');
-  let html = '<h3>contract ' + c.name + '</h3><p class="muted">' + c.summary + '</p>';
-  (c.fns || []).forEach(fn => {
-    html += '<div class="card"><strong>' + fn.name + ' → ' + fn.return_type + '</strong>' +
-      '<div class="muted">' + fn.intent + '</div>' +
-      '<div style="margin-top:6px"><span class="tag pure">uses ' + (fn.uses || ['pure']).join(', ') + '</span></div>';
-    if (fn.requires && fn.requires.length) html += '<div class="edge">require: ' + fn.requires.join('; ') + '</div>';
-    if (fn.ensures && fn.ensures.length) html += '<div class="edge">ensure: ' + fn.ensures.join('; ') + '</div>';
-    html += '</div>';
-  });
-  ins.innerHTML = html;
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
 }
-document.getElementById('search').addEventListener('input', async (e) => {
-  const q = e.target.value.trim();
-  if (!q) { if (ACTIVE_UNIT) selectUnit(ACTIVE_UNIT); return; }
-  const r = await fetch('/api/search?q=' + encodeURIComponent(q));
-  const hits = await r.json();
-  const sb = document.getElementById('storyboard');
-  document.getElementById('centerTitle').textContent = 'Search: ' + q;
-  sb.innerHTML = (hits || []).map(h =>
-    '<div class="step-card"><strong>[' + h.kind + '] ' + h.owner + ' :: ' + h.name + '</strong>' +
-    '<div class="muted">' + h.summary + '</div></div>'
-  ).join('') || '<p class="muted">No matches.</p>';
-});
-document.getElementById('copySlice').addEventListener('click', async () => {
-  if (!ACTIVE_UNIT) return;
-  const r = await fetch('/api/slice?unit=' + encodeURIComponent(ACTIVE_UNIT));
-  const txt = await r.text();
-  await navigator.clipboard.writeText(txt);
-  alert('Copied contract-bounded AI slice for ' + ACTIVE_UNIT);
-});
-init();
-</script>
-</body>
-</html>
-`
+
+func splitQualified(pkg, name string) (string, string) {
+	if pkg == "" {
+		if idx := strings.Index(name, "::"); idx >= 0 {
+			return name[:idx], name[idx+2:]
+		}
+	}
+	return pkg, name
+}
+
+func findUnit(m *mapir.Map, pkg, name string) (mapir.UnitInfo, bool) {
+	pkg, name = splitQualified(pkg, name)
+	if pkg != "" {
+		for _, u := range m.Units {
+			if u.Package == pkg && u.Name == name {
+				return u, true
+			}
+		}
+		return mapir.UnitInfo{}, false
+	}
+	for _, u := range m.Units {
+		if u.Package == "" && u.Name == name {
+			return u, true
+		}
+	}
+	for _, u := range m.Units {
+		if u.Name == name {
+			return u, true
+		}
+	}
+	return mapir.UnitInfo{}, false
+}
+
+func findContract(m *mapir.Map, pkg, name string) (mapir.ContractInfo, bool) {
+	pkg, name = splitQualified(pkg, name)
+	if pkg != "" {
+		for _, c := range m.Contracts {
+			if c.Package == pkg && c.Name == name {
+				return c, true
+			}
+		}
+		return mapir.ContractInfo{}, false
+	}
+	for _, c := range m.Contracts {
+		if c.Package == "" && c.Name == name {
+			return c, true
+		}
+	}
+	for _, c := range m.Contracts {
+		if c.Name == name {
+			return c, true
+		}
+	}
+	return mapir.ContractInfo{}, false
+}
+
+func hasTag(tags []string, want string) bool {
+	if !strings.HasPrefix(want, "#") {
+		want = "#" + want
+	}
+	for _, t := range tags {
+		if strings.EqualFold(t, want) {
+			return true
+		}
+	}
+	return false
+}

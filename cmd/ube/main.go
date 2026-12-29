@@ -118,7 +118,7 @@ func usage() {
   %s <dir|file> [--trace]      Compile & execute project world entry
   %s <dir|file> [-o out]  Emit WASI Preview 2 .wit specification
   %s <dir|file> [-o out]     Eject project to safe Rust traits/mods
-  %s <dir|file> [--addr :7777]  Launch embedded Ube Lens web explorer
+  %s <dir|file> [--addr :7777] [--headless] [--cors origin]  Launch Ube Lens explorer or headless API
   %s <E0xxx>               Explain a diagnostic code
 `,
 		cPurple("ube"), cWhite(version),
@@ -287,17 +287,46 @@ func cmdEject(args []string) {
 func cmdUI(args []string) {
 	fs := flag.NewFlagSet("ui", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:7777", "listen address")
-	_ = fs.Parse(args)
+	headless := fs.Bool("headless", false, "run API-only headless server without the built-in web UI")
+	cors := fs.String("cors", "", "Access-Control-Allow-Origin header (defaults to '*' in --headless mode; 'none' disables)")
+	reordered := reorderFlags(args, map[string]bool{"addr": true, "cors": true})
+	_ = fs.Parse(reordered)
 	target := "."
 	if fs.NArg() > 0 {
 		target = fs.Arg(0)
 	}
 	proj, cp := loadAndCheck(target)
 	m := mapir.Build(cp)
-	if err := ui.Serve(proj, m, *addr); err != nil {
+	if err := ui.ServeWithOptions(proj, m, ui.Options{
+		Addr:     *addr,
+		Headless: *headless,
+		CORS:     *cors,
+	}); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func reorderFlags(args []string, valueFlags map[string]bool) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flags = append(flags, a)
+			name := strings.TrimLeft(a, "-")
+			if !strings.Contains(name, "=") && valueFlags[name] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
 }
 
 func cmdBuildOrRun(args []string, execute bool, verify bool) {

@@ -46,8 +46,27 @@ go build -o ube ./cmd/ube
 | `ube run <dir\|file> [--trace]` | Compile and execute the world entry |
 | `ube emit-wit <dir\|file> [-o out]` | Emit WASI Preview 2 `.wit` interfaces |
 | `ube eject <dir\|file> [-o out]` | Eject project to safe Rust traits and modules |
-| `ube ui <dir\|file> [--addr :7777]` | Launch the embedded **Ube Lens** web explorer |
+| `ube ui <dir\|file> [--addr :7777] [--headless] [--cors origin]` | Launch **Ube Lens** web explorer or headless JSON/text API |
 | `ube explain <E0xxx>` | Explain a diagnostic code |
+
+## Headless Ube Lens API
+
+Run `ube ui <dir|file> --headless` to serve only the **Ube Lens** API (with CORS defaulting to `*`; pass `--cors <origin>` to restrict or `--cors none` to disable) so you can build your own UI. You can also embed it from Go via `ui.NewHandler(proj, m, ui.Options{Headless: true})`.
+
+| Endpoint | Description |
+|---|---|
+| `GET /api` (and `GET /` in headless mode) | API metadata, counts, and endpoint catalog |
+| `GET /api/health` | Health status and mode |
+| `GET /api/map` | Full Glass-Box IR (`*.ubemap.json`) |
+| `GET /api/world` | World metadata, `uses`, `exports`, `entry`, and bindings |
+| `GET /api/units[?pkg=&tag=&implements=]` | List visible units (`[]` when empty) |
+| `GET /api/units/{name}` | Single unit by name or `pkg::name` |
+| `GET /api/contracts[?pkg=&tag=&foreign=]` | List visible contracts (`[]` when empty) |
+| `GET /api/contracts/{name}` | Single contract by name or `pkg::name` |
+| `GET /api/story[?unit=&fn=&with_contracts=&format=json\|text]` | Narrative storyboard |
+| `GET /api/search?q=<query>[&kind=]` | Search narratives, steps, units, contracts, and `#tags` |
+| `GET /api/slice?unit=<name>[&step=&format=json\|text]` | Contract-bounded AI slice |
+| `GET /api/source?unit=\|contract=<name>[&pkg=&line=&end=&format=json\|text]` | Source snippet (encapsulation-safe; private library files are hidden) |
 
 ## Libraries & Packages
 
