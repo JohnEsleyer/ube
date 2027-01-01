@@ -1764,7 +1764,8 @@ async function openApiModal() {
   const r = await fetch('/api');
   const info = await r.json();
   const body = document.getElementById('apiModalBody');
-  body.innerHTML = '<p class="muted" style="margin-top:0">Build your own UI against Ube Lens using headless mode (CORS enabled by default):</p>' +
+  body.innerHTML = (info.philosophy ? '<p style="margin:0 0 10px;color:var(--accent-hi);font-size:12.5px">' + esc(info.philosophy) + '</p>' : '') +
+    '<p class="muted" style="margin-top:0">Build your own UI against Ube Lens using headless mode (CORS enabled by default):</p>' +
     '<div class="code-wrap" style="margin-bottom:14px"><div class="code-scroll"><div class="code-line"><span class="ln">$</span><span class="lc">ube ui . --headless --addr 127.0.0.1:7777</span></div></div></div>' +
     (info.endpoints || []).map(ep =>
       '<div class="api-row">' +

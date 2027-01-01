@@ -16,7 +16,7 @@ var ExplainError = map[string]string{
 	"E0499": "cannot borrow as `mut` more than once in the same call",
 	"E0502": "cannot borrow as `mut` while already borrowed as `view` (or mutate through `view`)",
 	"E0597": "borrowed value does not live long enough (`view`/`mut` loans are second-class)",
-	"E0601": "missing required narrative (`summary`, `intent`, or `step` description)",
+	"E0601": "missing required narrative (`summary`, `intent`, or `step` description) — Ube refuses black-box code; every declaration must stay readable to humans",
 	"E0602": "contract wall violation (missing method, signature mismatch, or undeclared `requires`)",
 	"E0603": "world wiring error (missing or mismatched `needs` binding in world.ube)",
 	"E0701": "unreachable `step` (never reached from function `entry`)",

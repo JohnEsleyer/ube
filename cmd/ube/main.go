@@ -106,6 +106,7 @@ func main() {
 
 func usage() {
 	fmt.Printf(`%s %s
+%s
 
 %s
   %s <dir|file>              Parse & verify contracts, effects, and typed step DAGs
@@ -122,6 +123,7 @@ func usage() {
   %s <E0xxx>               Explain a diagnostic code
 `,
 		cPurple("ube"), cWhite(version),
+		cDim("Never let a codebase become a black box — keep code readable in the age of AI."),
 		cWhite("Usage:"),
 		cPurple("ube check"),
 		cPurple("ube map"),

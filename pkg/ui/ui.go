@@ -28,12 +28,13 @@ type apiEndpoint struct {
 }
 
 type apiIndex struct {
-	Name      string        `json:"name"`
-	Version   string        `json:"version"`
-	Headless  bool          `json:"headless"`
-	World     string        `json:"world,omitempty"`
-	Counts    apiCounts     `json:"counts"`
-	Endpoints []apiEndpoint `json:"endpoints"`
+	Name       string        `json:"name"`
+	Version    string        `json:"version"`
+	Philosophy string        `json:"philosophy"`
+	Headless   bool          `json:"headless"`
+	World      string        `json:"world,omitempty"`
+	Counts     apiCounts     `json:"counts"`
+	Endpoints  []apiEndpoint `json:"endpoints"`
 }
 
 type apiCounts struct {
@@ -120,12 +121,13 @@ func NewHandler(proj *ast.Project, m *mapir.Map, opts Options) http.Handler {
 			worldName = m.World.Name
 		}
 		writeJSON(w, http.StatusOK, apiIndex{
-			Name:      "Ube Lens API",
-			Version:   version,
-			Headless:  opts.Headless,
-			World:     worldName,
-			Counts:    apiCounts{Contracts: len(m.Contracts), Units: len(m.Units)},
-			Endpoints: endpointsCatalog,
+			Name:       "Ube Lens API",
+			Version:    version,
+			Philosophy: "Never let a codebase become a black box for humans — keep code readable in the age of AI.",
+			Headless:   opts.Headless,
+			World:      worldName,
+			Counts:     apiCounts{Contracts: len(m.Contracts), Units: len(m.Units)},
+			Endpoints:  endpointsCatalog,
 		})
 	}
 

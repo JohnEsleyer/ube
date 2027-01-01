@@ -1,8 +1,20 @@
 # Ube (`0.0.1-alpha`)
 
-A contract-walled, typed-flow programming language built for human clarity in the AI coding era.
+A contract-walled, typed-flow programming language built so a codebase never becomes a black box for humans in the age of AI.
 
 > Every file is a single sealed `world`, `contract`, or `unit`. Units communicate only across formal contracts (`require`, `ensure`, `uses`), execution flow is a statically typed forward DAG (`step`, `next`, `branch`, `route`, `repeat`, `call`, `done`, `fail`), and plain-English narratives (`summary`, `intent`, `#tags`) are first-class AST nodes.
+
+## Philosophy: Never a Black Box
+
+AI can generate code rapidly, but humans still own correctness, boundaries, and change. Ube treats **human readability as a compiler-enforced property**:
+
+- **Plain English is Layer 1** — mandatory `summary`, `intent`, and `step` descriptions (`E0601`) live inside the AST and drive maps, storyboards, search, and **Ube Lens** so narratives never drift from code.
+- **Sealed walls, explicit doors** — no free-form file imports; units stay import-free and dependencies cross formal contracts wired in `world.ube`.
+- **Visible execution flow** — explicit forward-only typed step DAGs checked for reachability, cycles, closed paths, and port isolation.
+- **Honest effects and boundaries** — `require`/`ensure` contract traps and explicit `uses pure` vs named capabilities.
+- **No lock-in** — eject to safe Rust (`ube eject`) or emit WASI Preview 2 interfaces (`ube emit-wit`).
+
+Read the full manifesto in [PHILOSOPHY.md](PHILOSOPHY.md).
 
 ## Features
 

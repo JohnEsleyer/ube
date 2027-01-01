@@ -60,13 +60,14 @@ func TestHeadlessModeAndAPI(t *testing.T) {
 		t.Fatalf("headless CORS header: got %q, want '*'", got)
 	}
 	var idx struct {
-		Headless  bool  `json:"headless"`
-		Endpoints []any `json:"endpoints"`
+		Philosophy string `json:"philosophy"`
+		Headless   bool   `json:"headless"`
+		Endpoints  []any  `json:"endpoints"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &idx); err != nil {
 		t.Fatalf("decode index: %v", err)
 	}
-	if !idx.Headless || len(idx.Endpoints) == 0 {
+	if !idx.Headless || len(idx.Endpoints) == 0 || !strings.Contains(idx.Philosophy, "black box") {
 		t.Fatalf("unexpected api index: %+v", idx)
 	}
 
