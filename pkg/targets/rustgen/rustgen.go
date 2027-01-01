@@ -13,7 +13,7 @@ import (
 //   - contract -> pub trait
 //   - unit     -> pub mod + struct implementing the trait
 //   - summary/intent -> /// doc comments
-//   - require/ensure -> debug_assert!
+//   - require/ensure -> assert!
 //   - step DAG -> enum _Step + loop { match _step { ... } }
 func Emit(cp *typecheck.CheckedProject) string {
 	var sb strings.Builder
@@ -73,7 +73,7 @@ func Emit(cp *typecheck.CheckedProject) string {
 			}
 			fmt.Fprintf(&sb, "    fn %s(&self%s)%s {\n", cf.Name, rustParams(cf.Params), rustRet(cf.ReturnType))
 			for _, req := range cf.Requires {
-				fmt.Fprintf(&sb, "        debug_assert!(%s, %q);\n", rustExpr(req.Cond, nil), req.Message)
+				fmt.Fprintf(&sb, "        assert!(%s, %q);\n", rustExpr(req.Cond, nil), req.Message)
 			}
 			modPath := ""
 			if fi.Config.Rust.Crate != "" {
@@ -90,7 +90,7 @@ func Emit(cp *typecheck.CheckedProject) string {
 				if len(cf.Ensures) > 0 {
 					sb.WriteString("        if let Ok(ref result) = _fres {\n")
 					for _, ens := range cf.Ensures {
-						fmt.Fprintf(&sb, "            debug_assert!(%s, %q);\n", rustExpr(ens.Cond, nil), ens.Message)
+						fmt.Fprintf(&sb, "            assert!(%s, %q);\n", rustExpr(ens.Cond, nil), ens.Message)
 					}
 					sb.WriteString("        }\n")
 				}
@@ -98,7 +98,7 @@ func Emit(cp *typecheck.CheckedProject) string {
 			} else {
 				fmt.Fprintf(&sb, "        let result = %s;\n", call)
 				for _, ens := range cf.Ensures {
-					fmt.Fprintf(&sb, "        debug_assert!(%s, %q);\n", rustExpr(ens.Cond, nil), ens.Message)
+					fmt.Fprintf(&sb, "        assert!(%s, %q);\n", rustExpr(ens.Cond, nil), ens.Message)
 				}
 				sb.WriteString("        result\n")
 			}
@@ -222,7 +222,7 @@ func emitRustFn(sb *strings.Builder, cp *typecheck.CheckedProject, u *ast.UnitDe
 	fmt.Fprintf(sb, "%sfn %s(&self%s)%s {\n", pad, fn.Name, rustParams(fn.Params), rustRet(fn.ReturnType))
 	if cf := cp.ContractFns[u.Implements+"."+fn.Name]; cf != nil {
 		for _, req := range cf.Requires {
-			fmt.Fprintf(sb, "%s    debug_assert!(%s, %q);\n", pad, rustExpr(req.Cond, u), req.Message)
+			fmt.Fprintf(sb, "%s    assert!(%s, %q);\n", pad, rustExpr(req.Cond, u), req.Message)
 		}
 	}
 	fmt.Fprintf(sb, "%s    enum _Step {\n", pad)
@@ -408,8 +408,52 @@ func rustExpr(expr ast.Expr, u *ast.UnitDecl) string {
 		}
 		return fmt.Sprintf("%s(%s)", rustExpr(e.Callee, u), strings.Join(args, ", "))
 	case *ast.RepeatExpr:
-		return "/* repeat " + e.Label + " */ Default::default()"
+		return emitRustRepeatExpr(e, u)
 	default:
 		return "()"
+	}
+}
+
+func emitRustRepeatExpr(e *ast.RepeatExpr, u *ast.UnitDecl) string {
+	var b strings.Builder
+	b.WriteString("{\n")
+	for _, st := range e.States {
+		fmt.Fprintf(&b, "let mut %s: %s = %s;\n", st.Name, rustType(st.Type, ast.LoanNone), rustExpr(st.Init, u))
+	}
+	b.WriteString("loop {\n")
+	emitRustRepeatBlock(&b, e.Body, e.States, u)
+	b.WriteString("}\n}")
+	return b.String()
+}
+
+func emitRustRepeatBlock(b *strings.Builder, blk *ast.BlockStmt, states []ast.RepeatState, u *ast.UnitDecl) {
+	if blk == nil {
+		return
+	}
+	for _, s := range blk.Stmts {
+		switch st := s.(type) {
+		case *ast.LetStmt:
+			fmt.Fprintf(b, "let %s = %s;\n", st.Name, rustExpr(st.Value, u))
+		case *ast.BranchStmt:
+			fmt.Fprintf(b, "if %s {\n", rustExpr(st.Cond, u))
+			emitRustRepeatBlock(b, st.Then, states, u)
+			b.WriteString("} else {\n")
+			emitRustRepeatBlock(b, st.Else, states, u)
+			b.WriteString("}\n")
+		case *ast.FinishStmt:
+			fmt.Fprintf(b, "break %s;\n", rustExpr(st.Value, u))
+		case *ast.AgainStmt:
+			for i, arg := range st.Args {
+				fmt.Fprintf(b, "let _next_%d = %s;\n", i, rustExpr(arg, u))
+			}
+			for i, state := range states {
+				if i < len(st.Args) {
+					fmt.Fprintf(b, "%s = _next_%d;\n", state.Name, i)
+				}
+			}
+			b.WriteString("continue;\n")
+		default:
+			emitRustBlock(b, &ast.BlockStmt{Stmts: []ast.Stmt{s}}, u, nil, "")
+		}
 	}
 }
