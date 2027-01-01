@@ -672,25 +672,86 @@ func Search(m *Map, query string) []SearchHit {
 
 // SliceForAI returns the minimal contract-bounded context for an LLM:
 // ONLY the target unit + the contracts it implements/requires (never other units' source).
+// SliceForAI returns minimal contract-bounded context (depth 1) for a unit.
 func SliceForAI(proj *ast.Project, m *Map, unitName, stepFilter string) (string, error) {
+	return SliceForAIWithDepth(proj, m, unitName, stepFilter, 1)
+}
+
+// SliceForAIWithDepth returns contract-bounded context for a unit.
+// At depth <= 1, only the target unit and its direct contract walls are emitted.
+// At depth >= 2, units wired to satisfy required contracts (and their contracts)
+// are progressively included via BFS.
+func SliceForAIWithDepth(proj *ast.Project, m *Map, unitName, stepFilter string, depth int) (string, error) {
 	u, ok := proj.Units[unitName]
 	if !ok {
 		return "", fmt.Errorf("unknown unit %q", unitName)
 	}
+	if depth < 1 {
+		depth = 1
+	}
+
+	type queueItem struct {
+		unitName string
+		level    int
+	}
+	visitedUnits := map[string]bool{unitName: true}
+	depUnits := []string{}
+	neededContracts := make(map[string]bool)
+
+	addUnitContracts := func(unit *ast.UnitDecl) {
+		if unit.Implements != "" {
+			neededContracts[unit.Implements] = true
+		}
+		for _, r := range unit.Requires {
+			neededContracts[r] = true
+		}
+	}
+
+	q := []queueItem{{unitName: unitName, level: 1}}
+	for len(q) > 0 {
+		cur := q[0]
+		q = q[1:]
+		cu, exists := proj.Units[cur.unitName]
+		if !exists {
+			continue
+		}
+		addUnitContracts(cu)
+		if cur.level >= depth {
+			continue
+		}
+		// Expand to local units implementing any required contract of cur.
+		reqSet := make(map[string]bool, len(cu.Requires))
+		for _, r := range cu.Requires {
+			reqSet[r] = true
+		}
+		var nextNames []string
+		for name, cand := range proj.Units {
+			if visitedUnits[name] {
+				continue
+			}
+			if reqSet[cand.Implements] {
+				nextNames = append(nextNames, name)
+			}
+		}
+		sort.Strings(nextNames)
+		for _, name := range nextNames {
+			visitedUnits[name] = true
+			depUnits = append(depUnits, name)
+			q = append(q, queueItem{unitName: name, level: cur.level + 1})
+		}
+	}
+
 	up := proj.UnitPrograms[unitName]
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "# AI Slice for Unit: %s\n", u.Name)
-	sb.WriteString("# Contract-bounded context: dependency implementations are intentionally omitted.\n\n")
+	fmt.Fprintf(&sb, "# AI Slice for Unit: %s (depth %d)\n", u.Name, depth)
+	if depth <= 1 {
+		sb.WriteString("# Contract-bounded context: dependency implementations are intentionally omitted.\n\n")
+	} else {
+		sb.WriteString("# Progressive context: includes dependency units implementing required contracts up to depth.\n\n")
+	}
 
-	needed := make(map[string]bool)
-	if u.Implements != "" {
-		needed[u.Implements] = true
-	}
-	for _, r := range u.Requires {
-		needed[r] = true
-	}
-	cnames := make([]string, 0, len(needed))
-	for n := range needed {
+	cnames := make([]string, 0, len(neededContracts))
+	for n := range neededContracts {
 		cnames = append(cnames, n)
 	}
 	sort.Strings(cnames)
@@ -726,5 +787,17 @@ func SliceForAI(proj *ast.Project, m *Map, unitName, stepFilter string) (string,
 		fmt.Fprintf(&sb, "## FOCUS STEP: %s\n", stepFilter)
 	}
 	fmt.Fprintf(&sb, "## TARGET UNIT %s (%s)\n```ube\n%s\n```\n", u.Name, up.File, strings.TrimSpace(string(rawUnit)))
+
+	for _, dn := range depUnits {
+		dup := proj.UnitPrograms[dn]
+		if dup == nil {
+			continue
+		}
+		rawDep, err := os.ReadFile(dup.File)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&sb, "\n## DEPENDENCY UNIT %s (%s)\n```ube\n%s\n```\n", dn, dup.File, strings.TrimSpace(string(rawDep)))
+	}
 	return sb.String(), nil
 }

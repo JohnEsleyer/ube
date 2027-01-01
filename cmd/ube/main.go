@@ -200,6 +200,7 @@ func cmdAudit(args []string) {
 	fs := flag.NewFlagSet("audit", flag.ExitOnError)
 	asJSON := fs.Bool("json", false, "output audit report as JSON")
 	strict := fs.Bool("strict", false, "exit non-zero if warnings are found")
+	base := fs.String("base", "", "git ref to check narrative staleness against (e.g. HEAD~1, main)")
 	_ = fs.Parse(args)
 	target := "."
 	if fs.NArg() > 0 {
@@ -208,6 +209,12 @@ func cmdAudit(args []string) {
 	_, cp := loadAndCheck(target)
 	m := mapir.Build(cp)
 	report := audit.Run(m)
+	if *base != "" {
+		if err := audit.CheckStaleness(report, target, *base); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	}
 	if *asJSON {
 		b, _ := json.MarshalIndent(report, "", "  ")
 		fmt.Println(string(b))
@@ -255,14 +262,15 @@ func cmdSearch(args []string) {
 func cmdSlice(args []string) {
 	fs := flag.NewFlagSet("slice", flag.ExitOnError)
 	step := fs.String("step", "", "focus step id")
+	depth := fs.Int("depth", 1, "context depth (1 = contract walls only, 2+ = include dependency units)")
 	_ = fs.Parse(args)
 	if fs.NArg() < 2 {
-		fmt.Fprintln(os.Stderr, "usage: ube slice <dir|file> <unit> [--step id]")
+		fmt.Fprintln(os.Stderr, "usage: ube slice <dir|file> <unit> [--step id] [--depth N]")
 		os.Exit(2)
 	}
 	proj, cp := loadAndCheck(fs.Arg(0))
 	m := mapir.Build(cp)
-	out, err := mapir.SliceForAI(proj, m, fs.Arg(1), *step)
+	out, err := mapir.SliceForAIWithDepth(proj, m, fs.Arg(1), *step, *depth)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
