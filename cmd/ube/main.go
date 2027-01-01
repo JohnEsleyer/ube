@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/ube-lang/ube-native/pkg/ast"
+	"github.com/ube-lang/ube-native/pkg/audit"
 	"github.com/ube-lang/ube-native/pkg/loader"
 	"github.com/ube-lang/ube-native/pkg/mapir"
 	"github.com/ube-lang/ube-native/pkg/targets/nativec"
@@ -69,6 +70,8 @@ func main() {
 		cmdCheck(args)
 	case "map":
 		cmdMap(args)
+	case "audit":
+		cmdAudit(args)
 	case "story":
 		cmdStory(args)
 	case "search":
@@ -191,6 +194,29 @@ func cmdMap(args []string) {
 		return
 	}
 	fmt.Print(mapir.RenderMapASCII(m))
+}
+
+func cmdAudit(args []string) {
+	fs := flag.NewFlagSet("audit", flag.ExitOnError)
+	asJSON := fs.Bool("json", false, "output audit report as JSON")
+	strict := fs.Bool("strict", false, "exit non-zero if warnings are found")
+	_ = fs.Parse(args)
+	target := "."
+	if fs.NArg() > 0 {
+		target = fs.Arg(0)
+	}
+	_, cp := loadAndCheck(target)
+	m := mapir.Build(cp)
+	report := audit.Run(m)
+	if *asJSON {
+		b, _ := json.MarshalIndent(report, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		fmt.Print(audit.RenderASCII(report))
+	}
+	if *strict && report.HasWarnings() {
+		os.Exit(1)
+	}
 }
 
 func cmdStory(args []string) {

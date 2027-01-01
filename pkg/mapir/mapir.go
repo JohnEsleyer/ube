@@ -535,7 +535,7 @@ func RenderMapASCII(m *Map) string {
 		}
 		kind := "[contract]"
 		if c.IsForeign {
-			kind = "[foreign contract]"
+			kind = "[foreign contract · opaque]"
 		}
 		fmt.Fprintf(&sb, "  %s %s%s — %s\n", kind, displayName, tags, c.Summary)
 		for _, fn := range c.Fns {
